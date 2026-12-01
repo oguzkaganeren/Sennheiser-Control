@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Sennheiser Control
+Comment=Local Bluetooth GAIA v3 controller for Sennheiser MOMENTUM 4/5, MTW 4/5, and ACCENTUM headsets
+Exec=sennheiser-control
+Icon=sennheiser-control
+Terminal=false
+Categories=AudioVideo;Audio;Settings;HardwareSettings;
+Keywords=sennheiser;momentum;mtw;accentum;bluetooth;anc;equalizer;headphones;
+StartupWMClass=sennheiser-control

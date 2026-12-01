@@ -1,0 +1,36 @@
+# Sennheiser Control (Rust + gpui-kit)
+
+Linux desktop controller for **Sennheiser Bluetooth headphones & earbuds** built with **Rust** and **[`gpui-kit`](https://github.com/longbridge/gpui-kit)**, speaking Qualcomm/Sennheiser **GAIA v3** over local Bluetooth RFCOMM — no cloud account, no telemetry.
+
+Inspired by and incorporating verified GAIA v3 protocol findings from:
+- [Ariazonaa/momentum-control](https://github.com/Ariazonaa/momentum-control)
+- [DanSmith888/omarchy-momentum4](https://github.com/DanSmith888/omarchy-momentum4)
+
+## Supported Models
+
+The app detects the connected headset via GAIA `0x1206` (Model ID) and `0x1201` (Firmware Version) and enables only hardware-safe features for that model:
+
+| Model | ANC & Transparency | Equalizer & Sound | Model-Specific Features |
+|---|---|---|---|
+| **MOMENTUM 5** (`M5AEBT`) | Adaptive / Custom / Transparency / Off, blend slider, separate Transparency level (`0x1802`/`0x1803`), Anti-Wind (Off/Max) | Dynamic multi-band EQ, Smart Control presets, Custom presets, Bass Boost, Podcast mode | Immersive Audio (`0x3604`), Head Tracking (`0x3602`), Battery Protection (`0x060A`), Sidetone (`0x0805`) |
+| **MOMENTUM TW 5 / MTW 4 / MTW 3** | ANC & dedicated Transparency level, Anti-Wind, Pause on Transparency | Multi-band EQ, presets, Bass Boost | Battery Protection (MTW 4/5), Sidetone, Spatial Audio (MTW 5) |
+| **MOMENTUM 4** (`M4AEBT`) | Adaptive / Custom / Transparency / Off, unified ANC↔Transparency blend (`0x1A02`), Anti-Wind (Off/Auto/Max) | 5-band EQ, presets, Bass Boost (FW ≥ 3.x), Podcast mode | On-Head Detection, Smart Pause, Auto-Answer, Comfort Calls, Touch Controls, Multipoint (`0x060A`/`0x060B` strictly blocked on M4) |
+| **ACCENTUM / ACCENTUM Plus / ACCENTUM TW / Generic GAIA** | Live capability probing | Multi-band EQ, presets, Bass Boost | Sidetone, Auto Power Off, Audio Prompts |
+
+## Hardware Safety
+
+Hazardous and destructive GAIA commands (factory reset `0x0040`, firmware upgrade `0x02xx`, M4 power/link-drop hazards `0x0605`/`0x0607`/`0x0613`/`0x0685`, unpairing `0x1403`/`0x1405`/`0x1406`, MMI reset `0x1604`) are **hard-blocked** in [`src/protocol/gaia.rs`](src/protocol/gaia.rs).
+
+## Running
+
+```bash
+cargo run
+```
+
+If no physical Sennheiser headset is currently connected via Bluetooth, the app starts in **MOMENTUM 5 Simulator** mode so you can test every tab and switch between simulated models (`MOMENTUM 5`, `MOMENTUM TW 5`, `MOMENTUM 4`, `ACCENTUM Plus`) or connect to a real Bluetooth headset from the **Connections** tab.
+
+## Running Tests
+
+```bash
+cargo test
+```
