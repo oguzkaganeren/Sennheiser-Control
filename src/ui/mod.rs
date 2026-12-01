@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
@@ -124,12 +125,14 @@ pub struct SennheiserApp {
     discovered: Vec<DiscoveredDevice>,
     status_message: String,
     is_error_status: bool,
+    is_busy: bool,
     dark_mode: bool,
 
     anc_slider: Entity<SliderState>,
     transparency_slider: Entity<SliderState>,
     eq_sliders: Vec<Entity<SliderState>>,
-    _subscriptions: Vec<Subscription>,
+    _base_subscriptions: Vec<Subscription>,
+    eq_subscriptions: Vec<Subscription>,
 }
 
 impl SennheiserApp {
@@ -137,9 +140,8 @@ impl SennheiserApp {
         Theme::change(ThemeMode::Dark, Some(window), cx);
 
         let presets = load_all_presets();
-        let discovered = discover_bluetooth_devices();
-        let (client_opt, state, status_message) = Self::initial_connection(&discovered);
-        let client = Arc::new(Mutex::new(client_opt));
+        let state = HeadsetState::disconnected();
+        let client = Arc::new(Mutex::new(None));
 
         let anc_slider = cx.new(|_| {
             SliderState::new()
@@ -157,10 +159,9 @@ impl SennheiserApp {
                 .default_value(f32::from(state.transparency_level))
         });
 
-        let mut eq_sliders = Vec::new();
-        let mut subscriptions = Vec::new();
+        let mut base_subscriptions = Vec::new();
 
-        subscriptions.push(cx.subscribe(
+        base_subscriptions.push(cx.subscribe(
             &anc_slider,
             |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(v) => {
@@ -179,7 +180,7 @@ impl SennheiserApp {
             },
         ));
 
-        subscriptions.push(cx.subscribe(
+        base_subscriptions.push(cx.subscribe(
             &transparency_slider,
             |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(v) => {
@@ -198,10 +199,57 @@ impl SennheiserApp {
             },
         ));
 
-        for band_idx in 0..state.eq_config.band_count {
-            let initial = state.eq_gains.get(band_idx).copied().unwrap_or(0.0);
-            let min_db = state.eq_config.min_gain_db;
-            let max_db = state.eq_config.max_gain_db;
+        let mut app = Self {
+            client,
+            state,
+            nav: NavSection::Overview,
+            presets,
+            discovered: Vec::new(),
+            status_message: "Scanning Bluetooth headsets...".into(),
+            is_error_status: false,
+            is_busy: true,
+            dark_mode: true,
+            anc_slider,
+            transparency_slider,
+            eq_sliders: Vec::new(),
+            _base_subscriptions: base_subscriptions,
+            eq_subscriptions: Vec::new(),
+        };
+
+        app.rebuild_eq_sliders(cx);
+
+        // Run Bluetooth discovery + RFCOMM handshake off the UI thread so the window opens instantly.
+        cx.spawn_in(window, async move |this, cx| {
+            let bg = cx.background_executor().spawn(async move {
+                let discovered = discover_bluetooth_devices();
+                let (client_opt, state, status_message) = Self::initial_connection(&discovered);
+                (discovered, client_opt, state, status_message)
+            });
+            let (discovered, client_opt, state, status_message) = bg.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.discovered = discovered;
+                *this.client.lock().unwrap() = client_opt;
+                this.apply_new_state(state, window, cx);
+                this.status_message = status_message;
+                this.is_error_status = false;
+                this.is_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        app
+    }
+
+    fn rebuild_eq_sliders(&mut self, cx: &mut Context<Self>) {
+        self.eq_sliders.clear();
+        self.eq_subscriptions.clear();
+
+        let min_db = self.state.eq_config.min_gain_db;
+        let max_db = self.state.eq_config.max_gain_db;
+
+        for band_idx in 0..self.state.eq_config.band_count {
+            let initial = self.state.eq_gains.get(band_idx).copied().unwrap_or(0.0);
             let slider = cx.new(|_| {
                 SliderState::new()
                     .min(min_db)
@@ -210,7 +258,7 @@ impl SennheiserApp {
                     .default_value(initial)
             });
 
-            subscriptions.push(cx.subscribe(
+            self.eq_subscriptions.push(cx.subscribe(
                 &slider,
                 move |this, _, event: &SliderEvent, cx| match event {
                     SliderEvent::Change(v) => {
@@ -240,23 +288,17 @@ impl SennheiserApp {
                 },
             ));
 
-            eq_sliders.push(slider);
+            self.eq_sliders.push(slider);
         }
+    }
 
-        Self {
-            client,
-            state,
-            nav: NavSection::Overview,
-            presets,
-            discovered,
-            status_message,
-            is_error_status: false,
-            dark_mode: true,
-            anc_slider,
-            transparency_slider,
-            eq_sliders,
-            _subscriptions: subscriptions,
+    fn apply_new_state(&mut self, state: HeadsetState, window: &mut Window, cx: &mut Context<Self>) {
+        let band_count_changed = self.eq_sliders.len() != state.eq_config.band_count;
+        self.state = state;
+        if band_count_changed {
+            self.rebuild_eq_sliders(cx);
         }
+        self.sync_sliders_from_state(window, cx);
     }
 
     fn initial_connection(
@@ -359,27 +401,45 @@ impl SennheiserApp {
     }
 
     fn refresh_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let read_res = {
-            let mut guard = self.client.lock().unwrap();
-            match guard.as_mut() {
-                Some(client) => client.read_full_state(),
-                None => Err(crate::transport::TransportError::Disconnected),
-            }
-        };
-
-        match read_res {
-            Ok(new_state) => {
-                self.state = new_state;
-                self.sync_sliders_from_state(window, cx);
-                self.status_message = format!("Synced {}", self.state.model.display_name());
-                self.is_error_status = false;
-            }
-            Err(err) => {
-                self.status_message = format!("Refresh failed: {err}");
-                self.is_error_status = true;
-            }
+        if self.is_busy {
+            return;
         }
+        self.is_busy = true;
+        self.status_message = "Syncing headset state...".into();
+        self.is_error_status = false;
         cx.notify();
+
+        let client = Arc::clone(&self.client);
+        cx.spawn_in(window, async move |this, cx| {
+            let read_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = client.lock().unwrap();
+                    match guard.as_mut() {
+                        Some(c) => c.read_full_state(),
+                        None => Err(crate::transport::TransportError::Disconnected),
+                    }
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.is_busy = false;
+                match read_res {
+                    Ok(new_state) => {
+                        let name = new_state.model.display_name();
+                        this.apply_new_state(new_state, window, cx);
+                        this.status_message = format!("Synced {name}");
+                        this.is_error_status = false;
+                    }
+                    Err(err) => {
+                        this.status_message = format!("Refresh failed: {err}");
+                        this.is_error_status = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn connect_simulator(
@@ -392,8 +452,7 @@ impl SennheiserApp {
         match client.read_full_state() {
             Ok(state) => {
                 *self.client.lock().unwrap() = Some(client);
-                self.state = state;
-                self.sync_sliders_from_state(window, cx);
+                self.apply_new_state(state, window, cx);
                 self.status_message = format!(
                     "Simulator switched to {} ({})",
                     model.display_name(),
@@ -410,30 +469,66 @@ impl SennheiserApp {
     }
 
     fn connect_bluetooth(&mut self, mac: String, window: &mut Window, cx: &mut Context<Self>) {
-        match RfcommTransport::connect(&mac) {
-            Ok(transport) => {
-                let mut client = HeadsetClient::new(Box::new(transport));
-                match client.read_full_state() {
-                    Ok(state) => {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.status_message = format!("Connecting to {mac}...");
+        self.is_error_status = false;
+        cx.notify();
+
+        let mac_bg = mac.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let transport = RfcommTransport::connect(&mac_bg)?;
+                    let mut client = HeadsetClient::new(Box::new(transport));
+                    let state = client.read_full_state()?;
+                    Ok::<_, crate::transport::TransportError>((client, state))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.is_busy = false;
+                match result {
+                    Ok((client, state)) => {
                         let name = state.model.display_name();
-                        *self.client.lock().unwrap() = Some(client);
-                        self.state = state;
-                        self.sync_sliders_from_state(window, cx);
-                        self.status_message = format!("Connected to {name} ({mac})");
-                        self.is_error_status = false;
+                        *this.client.lock().unwrap() = Some(client);
+                        this.apply_new_state(state, window, cx);
+                        this.status_message = format!("Connected to {name} ({mac})");
+                        this.is_error_status = false;
                     }
                     Err(err) => {
-                        self.status_message = format!("Connected to {mac}, read failed: {err}");
-                        self.is_error_status = true;
+                        this.status_message = format!("Bluetooth connection failed: {err}");
+                        this.is_error_status = true;
                     }
                 }
-            }
-            Err(err) => {
-                self.status_message = format!("Bluetooth connection failed: {err}");
-                self.is_error_status = true;
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn scan_bluetooth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status_message = "Scanning Bluetooth devices...".into();
+        self.is_error_status = false;
         cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { discover_bluetooth_devices() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let count = found.len();
+                this.discovered = found;
+                this.status_message = format!("Discovered {count} Bluetooth device(s)");
+                this.is_error_status = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_preset(&mut self, preset: EqPreset, window: &mut Window, cx: &mut Context<Self>) {
@@ -590,8 +685,86 @@ impl SennheiserApp {
                                     .child("GAIA v3"),
                             ),
                     )
-                    // Device Hero Card
-                    .child(
+                    // Device Hero Card (or Skeleton while initial connection is in progress)
+                    .child(if self.is_busy && !self.state.connected {
+                        v_flex()
+                            .gap_3()
+                            .p_3()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.card_elevated)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Skeleton::new()
+                                            .w(px(52.0))
+                                            .h(px(52.0))
+                                            .rounded_full()
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .flex_1()
+                                            .child(Skeleton::new().w(px(104.0)).h(px(13.0)).rounded_md())
+                                            .child(
+                                                Skeleton::new()
+                                                    .secondary()
+                                                    .w(px(76.0))
+                                                    .h(px(10.0))
+                                                    .rounded_md(),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .child(
+                                                Skeleton::new()
+                                                    .secondary()
+                                                    .w(px(48.0))
+                                                    .h(px(10.0))
+                                                    .rounded_md(),
+                                            )
+                                            .child(
+                                                Skeleton::new()
+                                                    .secondary()
+                                                    .w(px(32.0))
+                                                    .h(px(10.0))
+                                                    .rounded_md(),
+                                            ),
+                                    )
+                                    .child(Skeleton::new().w_full().h(px(6.0)).rounded_full()),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(pal.border.opacity(0.6))
+                                    .child(
+                                        Skeleton::new()
+                                            .secondary()
+                                            .w(px(56.0))
+                                            .h(px(10.0))
+                                            .rounded_md(),
+                                    )
+                                    .child(
+                                        Skeleton::new()
+                                            .secondary()
+                                            .w(px(40.0))
+                                            .h(px(10.0))
+                                            .rounded_md(),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
                         v_flex()
                             .gap_3()
                             .p_3()
@@ -712,8 +885,9 @@ impl SennheiserApp {
                                     .text_color(pal.muted)
                                     .child(self.state.codec.label())
                                     .child(fw_label),
-                            ),
-                    )
+                            )
+                            .into_any_element()
+                    })
                     // Navigation items
                     .child(
                         v_flex()
@@ -792,7 +966,8 @@ impl SennheiserApp {
                         Button::new("sidebar-refresh")
                             .flex_1()
                             .small()
-                            .label("Sync")
+                            .disabled(self.is_busy)
+                            .label(if self.is_busy { "Syncing…" } else { "Sync" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.refresh_state(window, cx);
                             })),
@@ -981,6 +1156,119 @@ impl SennheiserApp {
                 .child(h_flex().w_full().gap_2().child(t2).child(t3))
                 .into_any_element()
         }
+    }
+
+    fn render_loading_skeleton(&self, content_w: f32, pal: Palette) -> impl IntoElement {
+        let mode_tile_skel = || Skeleton::new().flex_1().h(px(62.0)).rounded_xl();
+        let mode_grid: AnyElement = if content_w >= 720.0 {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(mode_tile_skel())
+                .child(mode_tile_skel())
+                .child(mode_tile_skel())
+                .child(mode_tile_skel())
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(h_flex().w_full().gap_2().child(mode_tile_skel()).child(mode_tile_skel()))
+                .child(h_flex().w_full().gap_2().child(mode_tile_skel()).child(mode_tile_skel()))
+                .into_any_element()
+        };
+
+        let eq_card = self
+            .card(pal)
+            .flex_1()
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(Skeleton::new().w(px(140.0)).h(px(14.0)).rounded_md())
+                    .child(Skeleton::new().secondary().w(px(210.0)).h(px(10.0)).rounded_md()),
+            )
+            .child(Skeleton::new().w_full().h(px(116.0)).rounded_lg())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Skeleton::new().secondary().w(px(56.0)).h(px(22.0)).rounded_md())
+                    .child(Skeleton::new().secondary().w(px(48.0)).h(px(22.0)).rounded_md())
+                    .child(Skeleton::new().secondary().w(px(44.0)).h(px(22.0)).rounded_md())
+                    .child(Skeleton::new().secondary().w(px(54.0)).h(px(22.0)).rounded_md()),
+            );
+
+        let quick_card = self
+            .card(pal)
+            .flex_1()
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(Skeleton::new().w(px(120.0)).h(px(14.0)).rounded_md())
+                    .child(Skeleton::new().secondary().w(px(180.0)).h(px(10.0)).rounded_md()),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(Skeleton::new().flex_1().h(px(62.0)).rounded_xl())
+                            .child(Skeleton::new().flex_1().h(px(62.0)).rounded_xl()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(Skeleton::new().flex_1().h(px(62.0)).rounded_xl())
+                            .child(Skeleton::new().flex_1().h(px(62.0)).rounded_xl()),
+                    ),
+            );
+
+        let bottom_row: AnyElement = if content_w >= 700.0 {
+            h_flex()
+                .w_full()
+                .gap_4()
+                .items_stretch()
+                .child(eq_card)
+                .child(quick_card)
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(eq_card)
+                .child(quick_card)
+                .into_any_element()
+        };
+
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(
+                self.card(pal)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(Skeleton::new().w(px(130.0)).h(px(14.0)).rounded_md())
+                                    .child(
+                                        Skeleton::new()
+                                            .secondary()
+                                            .w(px(240.0))
+                                            .h(px(10.0))
+                                            .rounded_md(),
+                                    ),
+                            )
+                            .child(Skeleton::new().w(px(88.0)).h(px(24.0)).rounded_full()),
+                    )
+                    .child(mode_grid)
+                    .child(Skeleton::new().secondary().w_full().h(px(10.0)).rounded_full()),
+            )
+            .child(bottom_row)
     }
 
     // ---- Pages ----
@@ -2218,14 +2506,8 @@ impl SennheiserApp {
                             .small()
                             .primary()
                             .label("Scan Devices")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.discovered = discover_bluetooth_devices();
-                                this.status_message = format!(
-                                    "Discovered {} Bluetooth device(s)",
-                                    this.discovered.len()
-                                );
-                                this.is_error_status = false;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.scan_bluetooth(window, cx);
                             })),
                     ),
             );
@@ -2491,22 +2773,27 @@ impl Render for SennheiserApp {
                             .overflow_y_scrollbar()
                             .px_5()
                             .py_4()
-                            .child(match self.nav {
-                                NavSection::Overview => {
-                                    self.render_overview_page(content_w, pal, cx).into_any_element()
+                            .child(if self.is_busy && !self.state.connected && self.nav != NavSection::Connections {
+                                self.render_loading_skeleton(content_w, pal)
+                                    .into_any_element()
+                            } else {
+                                match self.nav {
+                                    NavSection::Overview => {
+                                        self.render_overview_page(content_w, pal, cx).into_any_element()
+                                    }
+                                    NavSection::NoiseControl => self
+                                        .render_noise_control_page(content_w, pal, cx)
+                                        .into_any_element(),
+                                    NavSection::Equalizer => self
+                                        .render_equalizer_page(content_w, pal, cx)
+                                        .into_any_element(),
+                                    NavSection::Controls => {
+                                        self.render_controls_page(content_w, pal, cx).into_any_element()
+                                    }
+                                    NavSection::Connections => self
+                                        .render_connections_page(content_w, pal, cx)
+                                        .into_any_element(),
                                 }
-                                NavSection::NoiseControl => self
-                                    .render_noise_control_page(content_w, pal, cx)
-                                    .into_any_element(),
-                                NavSection::Equalizer => self
-                                    .render_equalizer_page(content_w, pal, cx)
-                                    .into_any_element(),
-                                NavSection::Controls => {
-                                    self.render_controls_page(content_w, pal, cx).into_any_element()
-                                }
-                                NavSection::Connections => self
-                                    .render_connections_page(content_w, pal, cx)
-                                    .into_any_element(),
                             }),
                     )
                     // Slim Status Bar
