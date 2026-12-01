@@ -6,6 +6,14 @@ Inspired by and incorporating verified GAIA v3 protocol findings from:
 - [Ariazonaa/momentum-control](https://github.com/Ariazonaa/momentum-control)
 - [DanSmith888/omarchy-momentum4](https://github.com/DanSmith888/omarchy-momentum4)
 
+## Screenshots
+
+### Overview (Live MOMENTUM 5 over Bluetooth RFCOMM)
+![Overview](screens/Screenshot_20261201_221605.png)
+
+### Parametric Equalizer Studio (8-Band MOMENTUM 5)
+![Equalizer](screens/Screenshot_20261201_221643.png)
+
 ## Supported Models
 
 The app detects the connected headset via GAIA `0x1206` (Model ID) and `0x1201` (Firmware Version) and enables only hardware-safe features for that model:
@@ -21,7 +29,17 @@ The app detects the connected headset via GAIA `0x1206` (Model ID) and `0x1201` 
 
 Hazardous and destructive GAIA commands (factory reset `0x0040`, firmware upgrade `0x02xx`, M4 power/link-drop hazards `0x0605`/`0x0607`/`0x0613`/`0x0685`, unpairing `0x1403`/`0x1405`/`0x1406`, MMI reset `0x1604`) are **hard-blocked** in [`src/protocol/gaia.rs`](src/protocol/gaia.rs).
 
-## Running
+## Installation
+
+### Arch Linux (AUR)
+
+```bash
+yay -S sennheiser-control-git
+# or
+paru -S sennheiser-control-git
+```
+
+### Build & Run from Source
 
 ```bash
 cargo run
