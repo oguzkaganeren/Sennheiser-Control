@@ -1,4 +1,9 @@
+mod connections;
+mod controls;
 mod eq_curve;
+mod equalizer;
+mod noise_control;
+mod overview;
 
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +18,9 @@ use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::desktop::DesktopNotifier;
 use crate::device::{HeadsetClient, HeadsetState, NoiseMode};
+use crate::history::record_sample;
 use crate::protocol::commands::{AntiWindMode, AudioPromptMode, SoundMode};
 use crate::protocol::models::DeviceModel;
 use crate::protocol::presets::{
@@ -217,6 +224,12 @@ pub struct SennheiserApp {
     anc_slider: Entity<SliderState>,
     transparency_slider: Entity<SliderState>,
     eq_sliders: Vec<Entity<SliderState>>,
+    eq_history: Vec<Vec<f32>>,
+    eq_drag_origin: Option<Vec<f32>>,
+    eq_ab_inactive: Option<Vec<f32>>,
+    eq_ab_slot: char,
+    notifier: DesktopNotifier,
+    focus_handle: FocusHandle,
     _base_subscriptions: Vec<Subscription>,
     eq_subscriptions: Vec<Subscription>,
 }
@@ -298,11 +311,18 @@ impl SennheiserApp {
             anc_slider,
             transparency_slider,
             eq_sliders: Vec::new(),
+            eq_history: Vec::new(),
+            eq_drag_origin: None,
+            eq_ab_inactive: None,
+            eq_ab_slot: 'A',
+            notifier: DesktopNotifier::new(true),
+            focus_handle: cx.focus_handle(),
             _base_subscriptions: base_subscriptions,
             eq_subscriptions: Vec::new(),
         };
 
         app.rebuild_eq_sliders(cx);
+        app.focus_handle.focus(window, cx);
 
         // Run Bluetooth discovery + RFCOMM handshake off the UI thread so the window opens instantly.
         cx.spawn_in(window, async move |this, cx| {
@@ -348,6 +368,9 @@ impl SennheiserApp {
                 &slider,
                 move |this, _, event: &SliderEvent, cx| match event {
                     SliderEvent::Change(v) => {
+                        if this.eq_drag_origin.is_none() {
+                            this.eq_drag_origin = Some(this.state.eq_gains.clone());
+                        }
                         let gain = (v.start() * 10.0).round() / 10.0;
                         if let Some(slot) = this.state.eq_gains.get_mut(band_idx) {
                             *slot = gain;
@@ -356,6 +379,9 @@ impl SennheiserApp {
                     }
                     SliderEvent::Release(v) => {
                         let gain = (v.start() * 10.0).round() / 10.0;
+                        if let Some(origin) = this.eq_drag_origin.take() {
+                            this.push_eq_history(origin);
+                        }
                         if let Some(slot) = this.state.eq_gains.get_mut(band_idx) {
                             *slot = gain;
                         }
@@ -379,9 +405,20 @@ impl SennheiserApp {
     }
 
     fn apply_new_state(&mut self, state: HeadsetState, window: &mut Window, cx: &mut Context<Self>) {
+        if state.connected && !state.simulated
+            && let Some(level) = state.battery
+        {
+            record_sample(state.model.display_name(), level, state.charging);
+        }
+        self.notifier.process(&state);
+
         let band_count_changed = self.eq_sliders.len() != state.eq_config.band_count;
         self.state = state;
         if band_count_changed {
+            self.eq_history.clear();
+            self.eq_drag_origin = None;
+            self.eq_ab_inactive = None;
+            self.eq_ab_slot = 'A';
             self.rebuild_eq_sliders(cx);
         }
         self.sync_sliders_from_state(window, cx);
@@ -617,10 +654,60 @@ impl SennheiserApp {
         .detach();
     }
 
+    fn push_eq_history(&mut self, previous: Vec<f32>) {
+        if self.state.eq_gains == previous {
+            return;
+        }
+        if self.eq_history.last() == Some(&previous) {
+            return;
+        }
+        self.eq_history.push(previous);
+        if self.eq_history.len() > 20 {
+            self.eq_history.remove(0);
+        }
+    }
+
+    fn undo_eq(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prev) = self.eq_history.pop() else {
+            return;
+        };
+        let band_count = self.state.eq_config.band_count;
+        let gains = resample_gains(&prev, band_count);
+        self.state.eq_gains = gains.clone();
+        self.sync_sliders_from_state(window, cx);
+        self.run_command(
+            "EQ change undone".into(),
+            move |c| c.apply_eq_curve(&gains),
+            cx,
+        );
+    }
+
+    fn toggle_eq_ab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let band_count = self.state.eq_config.band_count;
+        let current = self.state.eq_gains.clone();
+        let next = self
+            .eq_ab_inactive
+            .take()
+            .map(|g| resample_gains(&g, band_count))
+            .unwrap_or_else(|| vec![0.0; band_count]);
+        self.eq_ab_inactive = Some(current);
+        self.eq_ab_slot = if self.eq_ab_slot == 'A' { 'B' } else { 'A' };
+        let slot = self.eq_ab_slot;
+        self.state.eq_gains = next.clone();
+        self.sync_sliders_from_state(window, cx);
+        self.run_command(
+            format!("EQ compare → Slot {slot}"),
+            move |c| c.apply_eq_curve(&next),
+            cx,
+        );
+    }
+
     fn apply_preset(&mut self, preset: EqPreset, window: &mut Window, cx: &mut Context<Self>) {
         let band_count = self.state.eq_config.band_count;
         let gains = resample_gains(&preset.gains, band_count);
+        let prev = self.state.eq_gains.clone();
         self.state.eq_gains = gains.clone();
+        self.push_eq_history(prev);
         self.sync_sliders_from_state(window, cx);
         let name = preset.name.clone();
         self.run_command(
@@ -1610,1679 +1697,6 @@ impl SennheiserApp {
 
     // ---- Pages ----
 
-    fn render_overview_page(
-        &self,
-        content_w: f32,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let caps = self.state.capabilities.clone();
-        let active_mode = self.state.active_noise_mode();
-        let is_earbuds = self.state.model.form_factor() == "True Wireless";
-        let matched = match_preset(&self.presets, &self.state.eq_gains)
-            .unwrap_or("Custom")
-            .to_string();
-        let fw_label = self
-            .state
-            .firmware
-            .map(|f| format!("v{f}"))
-            .unwrap_or_else(|| "v—".into());
-
-        // Kopuz "Continue" Hero Card
-        let hero_card = self
-            .glass_card(pal)
-            .p_5()
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_4()
-                            .min_w_0()
-                            .flex_1()
-                            .child(headset_emblem_sized(
-                                is_earbuds,
-                                pal.noise_accent(active_mode),
-                                pal.fg,
-                                60.0,
-                            ))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(pal.amber)
-                                            .child(if self.state.simulated {
-                                                "Active Simulator"
-                                            } else {
-                                                "Connected Headset"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_semibold()
-                                            .text_color(pal.fg)
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(self.state.local_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(pal.muted)
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(format!(
-                                                "{} · {} · {fw_label}",
-                                                self.state.model_id,
-                                                self.state.model.form_factor()
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .child(self.pill_button(
-                                "hero-tune-eq".into(),
-                                "Tune EQ",
-                                true,
-                                false,
-                                pal,
-                                |this, _, _, cx| {
-                                    this.nav = NavSection::Equalizer;
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(self.pill_button(
-                                "hero-sync".into(),
-                                "Refresh",
-                                false,
-                                self.is_busy,
-                                pal,
-                                |this, _, window, cx| {
-                                    this.refresh_state(window, cx);
-                                },
-                                cx,
-                            )),
-                    ),
-            );
-
-        // Kopuz Library 4-Stat Summary Row
-        let battery_str = match (self.state.battery, self.state.charging) {
-            (Some(p), true) => format!("{p}% ⚡"),
-            (Some(p), false) => format!("{p}%"),
-            (None, _) => "—%".into(),
-        };
-        let stat_row: AnyElement = if content_w >= 640.0 {
-            h_flex()
-                .w_full()
-                .gap_3()
-                .child(self.stat_card(
-                    "Battery",
-                    battery_str,
-                    if self.state.battery_protection {
-                        "80% cap active".into()
-                    } else {
-                        "Standard charge".into()
-                    },
-                    if self.state.battery.unwrap_or(100) <= 20 {
-                        pal.danger
-                    } else {
-                        pal.fg
-                    },
-                    pal,
-                ))
-                .child(self.stat_card(
-                    "Noise Mode",
-                    active_mode.label().into(),
-                    format!("Blend {}%", self.state.anc_level),
-                    pal.amber,
-                    pal,
-                ))
-                .child(self.stat_card(
-                    "EQ Profile",
-                    matched.clone(),
-                    format!("{}-band DSP", self.state.eq_config.band_count),
-                    pal.fg,
-                    pal,
-                ))
-                .child(self.stat_card(
-                    "Audio Codec",
-                    self.state.codec.label().into(),
-                    fw_label,
-                    pal.fg,
-                    pal,
-                ))
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_2p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .child(self.stat_card(
-                            "Battery",
-                            battery_str,
-                            "Headset".into(),
-                            pal.fg,
-                            pal,
-                        ))
-                        .child(self.stat_card(
-                            "Noise Mode",
-                            active_mode.label().into(),
-                            format!("Blend {}%", self.state.anc_level),
-                            pal.amber,
-                            pal,
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .child(self.stat_card(
-                            "EQ Profile",
-                            matched.clone(),
-                            format!("{}-band", self.state.eq_config.band_count),
-                            pal.fg,
-                            pal,
-                        ))
-                        .child(self.stat_card(
-                            "Audio Codec",
-                            self.state.codec.label().into(),
-                            fw_label,
-                            pal.fg,
-                            pal,
-                        )),
-                )
-                .into_any_element()
-        };
-
-        let quick_presets: Vec<EqPreset> = self.presets.iter().take(5).cloned().collect();
-
-        let eq_card = self
-            .glass_card(pal)
-            .flex_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(self.section_heading(
-                        "Sound & Equalizer",
-                        "Live hardware frequency response",
-                        pal,
-                    ))
-                    .child(
-                        div()
-                            .id("open-eq-link")
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(pal.amber)
-                            .hover(|s| s.opacity(0.8))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.nav = NavSection::Equalizer;
-                                cx.notify();
-                            }))
-                            .child("Tune →"),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .rounded_lg()
-                    .bg(pal.card_sunken)
-                    .border_1()
-                    .border_color(pal.border)
-                    .child(eq_curve_canvas(
-                        self.state.eq_gains.clone(),
-                        self.state.eq_config.min_gain_db,
-                        self.state.eq_config.max_gain_db,
-                        pal.amber,
-                        pal.border,
-                        pal.muted.opacity(0.45),
-                        self.state.sound_mode == SoundMode::Podcast,
-                        116.0,
-                    )),
-            )
-            .child(
-                h_flex().w_full().flex_wrap().gap_1p5().children(
-                    quick_presets.into_iter().map(|preset| {
-                        let is_active = matched == preset.name;
-                        let name = preset.name.clone();
-                        self.pill_button(
-                            SharedString::from(format!("ov-preset-{name}")),
-                            name,
-                            is_active,
-                            false,
-                            pal,
-                            move |this, _, window, cx| {
-                                this.apply_preset(preset.clone(), window, cx);
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-            );
-
-        let quick_controls_card = self
-            .glass_card(pal)
-            .flex_1()
-            .child(self.section_heading(
-                "Quick Controls",
-                "One-click hardware feature toggles",
-                pal,
-            ))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(self.render_quick_toggle_tile(
-                                "qt-bass",
-                                "Bass Boost",
-                                "Low-end warmth",
-                                self.state.bass_boost,
-                                pal.amber,
-                                pal,
-                                |this, _, _, cx| {
-                                    let next = !this.state.bass_boost;
-                                    this.state.bass_boost = next;
-                                    this.run_command(
-                                        format!(
-                                            "Bass Boost {}",
-                                            if next { "enabled" } else { "disabled" }
-                                        ),
-                                        move |c| c.set_bass_boost(next),
-                                        cx,
-                                    );
-                                },
-                                cx,
-                            ))
-                            .child(self.render_quick_toggle_tile(
-                                "qt-touch",
-                                "Touch Surface",
-                                "Earcup gestures",
-                                self.state.touch_controls_enabled,
-                                pal.good,
-                                pal,
-                                |this, _, _, cx| {
-                                    let next = !this.state.touch_controls_enabled;
-                                    this.state.touch_controls_enabled = next;
-                                    this.run_command(
-                                        format!(
-                                            "Touch Controls {}",
-                                            if next { "enabled" } else { "locked" }
-                                        ),
-                                        move |c| c.set_touch_controls(next),
-                                        cx,
-                                    );
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(if caps.spatial_audio {
-                                self.render_quick_toggle_tile(
-                                    "qt-spatial",
-                                    "Immersive Audio",
-                                    "3D soundstage",
-                                    self.state.immersive_audio,
-                                    pal.spatial,
-                                    pal,
-                                    |this, _, _, cx| {
-                                        let next = !this.state.immersive_audio;
-                                        this.state.immersive_audio = next;
-                                        if !next {
-                                            this.state.head_tracking = false;
-                                        }
-                                        this.run_command(
-                                            format!(
-                                                "Immersive Audio {}",
-                                                if next { "enabled" } else { "disabled" }
-                                            ),
-                                            move |c| c.set_immersive_audio(next),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                )
-                                .into_any_element()
-                            } else {
-                                self.render_quick_toggle_tile(
-                                    "qt-smartpause",
-                                    "Smart Pause",
-                                    "Pause on take-off",
-                                    self.state.smart_pause,
-                                    pal.amber,
-                                    pal,
-                                    |this, _, _, cx| {
-                                        let next = !this.state.smart_pause;
-                                        this.state.smart_pause = next;
-                                        this.run_command(
-                                            format!(
-                                                "Smart Pause {}",
-                                                if next { "enabled" } else { "disabled" }
-                                            ),
-                                            move |c| c.set_smart_pause(next),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                )
-                                .into_any_element()
-                            })
-                            .child(if caps.battery_protection {
-                                self.render_quick_toggle_tile(
-                                    "qt-batt-prot",
-                                    "80% Charge Cap",
-                                    "Battery protection",
-                                    self.state.battery_protection,
-                                    pal.good,
-                                    pal,
-                                    |this, _, _, cx| {
-                                        let next = !this.state.battery_protection;
-                                        this.state.battery_protection = next;
-                                        this.run_command(
-                                            format!(
-                                                "Battery Protection {}",
-                                                if next { "enabled" } else { "disabled" }
-                                            ),
-                                            move |c| c.set_battery_protection(next),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                )
-                                .into_any_element()
-                            } else {
-                                self.render_quick_toggle_tile(
-                                    "qt-onhead",
-                                    "On-Head Sensor",
-                                    "Wear detection",
-                                    self.state.on_head_detection,
-                                    pal.good,
-                                    pal,
-                                    |this, _, _, cx| {
-                                        let next = !this.state.on_head_detection;
-                                        this.state.on_head_detection = next;
-                                        this.run_command(
-                                            format!(
-                                                "On-Head Detection {}",
-                                                if next { "enabled" } else { "disabled" }
-                                            ),
-                                            move |c| c.set_on_head_detection(next),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                )
-                                .into_any_element()
-                            }),
-                    ),
-            );
-
-        let bento_row: AnyElement = if content_w >= 700.0 {
-            h_flex()
-                .w_full()
-                .gap_4()
-                .items_stretch()
-                .child(eq_card)
-                .child(quick_controls_card)
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_4()
-                .child(eq_card)
-                .child(quick_controls_card)
-                .into_any_element()
-        };
-
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(hero_card)
-            .child(stat_row)
-            .child(
-                self.glass_card(pal)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(self.section_heading(
-                                "Noise Control",
-                                "Instant switching between isolation and ambient awareness",
-                                pal,
-                            ))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(pal.amber.opacity(0.14))
-                                    .border_1()
-                                    .border_color(pal.amber.opacity(0.32))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(pal.amber)
-                                    .child(active_mode.label()),
-                            ),
-                    )
-                    .child(self.render_noise_mode_grid(
-                        content_w,
-                        caps.anc_adaptive,
-                        [
-                            "Auto-adjusts to surroundings",
-                            "Manual ANC blend level",
-                            "Hear voices & environment",
-                            "Passive isolation only",
-                        ],
-                        pal,
-                        cx,
-                    ))
-                    .when(caps.anc_blend_slider, |el| {
-                        let lvl = self.state.anc_level;
-                        el.child(
-                            v_flex()
-                                .gap_1p5()
-                                .pt_1()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .font_medium()
-                                                .text_color(pal.muted)
-                                                .child("Full ANC"),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_semibold()
-                                                .text_color(pal.amber)
-                                                .child(format!("Balance {lvl}%")),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_medium()
-                                                .text_color(pal.muted)
-                                                .child("Full Transparency"),
-                                        ),
-                                )
-                                .child(
-                                    Slider::new(&self.anc_slider)
-                                        .disabled(!self.state.anc_enabled),
-                                ),
-                        )
-                    }),
-            )
-            .child(bento_row)
-    }
-
-    fn render_noise_control_page(
-        &self,
-        content_w: f32,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let caps = self.state.capabilities.clone();
-        let current_wind = self.state.anc_modes.anti_wind.unwrap_or(AntiWindMode::Off);
-
-        let mut page = v_flex().w_full().gap_4();
-
-        page = page.child(
-            self.glass_card(pal)
-                .child(self.section_heading(
-                    "Active Noise Control Mode",
-                    "Choose how your headset filters or passes ambient sound",
-                    pal,
-                ))
-                .child(self.render_noise_mode_grid(
-                    content_w,
-                    caps.anc_adaptive,
-                    [
-                        "Dynamically adapts to ambient noise",
-                        "Fine-tune isolation manually",
-                        "Natural ambient pass-through",
-                        "Disable active processing",
-                    ],
-                    pal,
-                    cx,
-                )),
-        );
-
-        if caps.anc_blend_slider {
-            let level = self.state.anc_level;
-            page = page.child(
-                self.glass_card(pal)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(self.section_heading(
-                                "ANC ↔ Transparency Balance",
-                                "Continuous hardware blend between cancellation and ambient sound",
-                                pal,
-                            ))
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(pal.card_elevated)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(pal.amber)
-                                    .child(format!("{level}%")),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                Slider::new(&self.anc_slider).disabled(!self.state.anc_enabled),
-                            )
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().text_color(pal.muted).child("0% · Full ANC"))
-                                    .child(div().text_color(pal.dim).child("50% · Balanced"))
-                                    .child(
-                                        div()
-                                            .text_color(pal.muted)
-                                            .child("100% · Full Transparency"),
-                                    ),
-                            ),
-                    ),
-            );
-        }
-
-        if caps.separate_transparency_level {
-            let tr_level = self.state.transparency_level;
-            page = page.child(
-                self.glass_card(pal)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(self.section_heading(
-                                "Dedicated Transparency Level",
-                                "Independent ambient gain supported on MOMENTUM 5 and MTW models",
-                                pal,
-                            ))
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(pal.amber.opacity(0.14))
-                                    .border_1()
-                                    .border_color(pal.amber.opacity(0.32))
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(pal.amber)
-                                    .child(format!("{tr_level}%")),
-                            ),
-                    )
-                    .child(Slider::new(&self.transparency_slider)),
-            );
-        }
-
-        page = page.child(
-            self.glass_card(pal)
-                .child(self.section_heading(
-                    "Wind Noise Reduction & Ambient Behavior",
-                    "Reduce outdoor wind turbulence and configure transparency pause",
-                    pal,
-                ))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_medium()
-                                        .text_color(pal.fg)
-                                        .child("Anti-Wind Reduction"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(pal.muted)
-                                        .child("Available modes automatically match your headset"),
-                                ),
-                        )
-                        .child(h_flex().gap_1p5().children(
-                            caps.anti_wind_modes.iter().copied().map(|mode| {
-                                let selected = current_wind == mode;
-                                self.pill_button(
-                                    SharedString::from(format!("anti-wind-{mode:?}")),
-                                    mode.label(),
-                                    selected,
-                                    false,
-                                    pal,
-                                    move |this, _, _, cx| {
-                                        let table = this.state.anc_modes.clone();
-                                        this.state.anc_modes.anti_wind = Some(mode);
-                                        this.run_command(
-                                            format!("Anti-Wind → {}", mode.label()),
-                                            move |c| c.set_anti_wind(mode, &table),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                )
-                            }),
-                        )),
-                )
-                .when(caps.pause_on_transparency, |el| {
-                    el.child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(pal.border)
-                            .child(
-                                v_flex()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(pal.fg)
-                                            .child("Pause Audio on Transparency"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(pal.muted)
-                                            .child("Automatically pause playback when activating Transparency"),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("transparency-pause-sw")
-                                    .checked(self.state.transparency_pause)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        let enabled = *checked;
-                                        this.state.transparency_pause = enabled;
-                                        this.run_command(
-                                            format!(
-                                                "Pause on Transparency {}",
-                                                if enabled { "enabled" } else { "disabled" }
-                                            ),
-                                            move |c| c.set_transparency_pause(enabled),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                }),
-        );
-
-        page
-    }
-
-    fn render_equalizer_page(
-        &self,
-        content_w: f32,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let caps = self.state.capabilities.clone();
-        let matched = match_preset(&self.presets, &self.state.eq_gains);
-        let eq_disabled = self.state.sound_mode == SoundMode::Podcast;
-        let compact_bands = self.eq_sliders.len() >= 7 && content_w < 780.0;
-
-        let mut page = v_flex().w_full().gap_4();
-
-        page = page.child(
-            self.glass_card(pal)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(self.section_heading(
-                            "Parametric Equalizer Studio",
-                            "Drag faders to sculpt your frequency response (0.5 dB precision)",
-                            pal,
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .flex_shrink_0()
-                                .child(self.pill_button(
-                                    "save-custom-preset".into(),
-                                    "+ Save Preset",
-                                    false,
-                                    eq_disabled,
-                                    pal,
-                                    |this, _, _, cx| {
-                                        this.save_current_as_custom_preset(cx);
-                                    },
-                                    cx,
-                                ))
-                                .child(self.pill_button(
-                                    "reset-eq-btn".into(),
-                                    "Reset 0 dB",
-                                    false,
-                                    eq_disabled,
-                                    pal,
-                                    |this, _, window, cx| {
-                                        let flat = EqPreset {
-                                            name: "Neutral".into(),
-                                            gains: vec![0.0; this.state.eq_config.band_count],
-                                            builtin: true,
-                                        };
-                                        this.apply_preset(flat, window, cx);
-                                    },
-                                    cx,
-                                )),
-                        ),
-                )
-                // Sunken dark glass EQ curve viewport
-                .child(
-                    div()
-                        .w_full()
-                        .rounded_xl()
-                        .bg(pal.card_sunken)
-                        .border_1()
-                        .border_color(pal.border)
-                        .p_2()
-                        .child(eq_curve_canvas(
-                            self.state.eq_gains.clone(),
-                            self.state.eq_config.min_gain_db,
-                            self.state.eq_config.max_gain_db,
-                            pal.amber,
-                            pal.border,
-                            pal.muted.opacity(0.45),
-                            eq_disabled,
-                            152.0,
-                        )),
-                )
-                // Vertical Band Faders in recessed glass well
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_around()
-                        .items_center()
-                        .py_4()
-                        .px_2()
-                        .rounded_xl()
-                        .bg(pal.card_sunken)
-                        .border_1()
-                        .border_color(pal.border)
-                        .children(self.eq_sliders.iter().enumerate().map(|(i, slider)| {
-                            let gain = self.state.eq_gains.get(i).copied().unwrap_or(0.0);
-                            let label = self
-                                .state
-                                .eq_labels
-                                .get(i)
-                                .cloned()
-                                .unwrap_or_else(|| format!("Band {}", i + 1));
-                            let active_gain = gain.abs() >= 0.05;
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(if active_gain {
-                                            pal.amber.opacity(0.16)
-                                        } else {
-                                            pal.card_elevated
-                                        })
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(if active_gain {
-                                            pal.amber
-                                        } else {
-                                            pal.muted
-                                        })
-                                        .child(if compact_bands {
-                                            format!("{gain:+.1}")
-                                        } else {
-                                            format!("{gain:+.1} dB")
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .h(px(148.0))
-                                        .flex()
-                                        .justify_center()
-                                        .child(Slider::new(slider).vertical().disabled(eq_disabled)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(pal.fg)
-                                        .child(label),
-                                )
-                        })),
-                )
-                // Kopuz-style Pill Presets Row
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(pal.muted)
-                                .child("Smart Control Presets")
-                                .child(match matched {
-                                    Some(name) => format!("Active: {name}"),
-                                    None => "Active: Custom Curve".into(),
-                                }),
-                        )
-                        .child(
-                            h_flex().w_full().flex_wrap().gap_2().children(
-                                self.presets.iter().cloned().map(|preset| {
-                                    let is_active = matched == Some(preset.name.as_str());
-                                    let name = preset.name.clone();
-                                    self.pill_button(
-                                        SharedString::from(format!("preset-{name}")),
-                                        name,
-                                        is_active,
-                                        eq_disabled,
-                                        pal,
-                                        move |this, _, window, cx| {
-                                            this.apply_preset(preset.clone(), window, cx);
-                                        },
-                                        cx,
-                                    )
-                                }),
-                            ),
-                        ),
-                ),
-        );
-
-        let mut bottom_row = if content_w >= 680.0 {
-            h_flex().w_full().gap_4().items_stretch()
-        } else {
-            v_flex().w_full().gap_4()
-        };
-
-        bottom_row = bottom_row.child(
-            self.glass_card(pal)
-                .flex_1()
-                .child(self.section_heading(
-                    "Sound Mode & Bass",
-                    "Hardware DSP profile and sub-bass enhancement",
-                    pal,
-                ))
-                .child(
-                    h_flex().gap_1p5().children(
-                        [SoundMode::Equalizer, SoundMode::Podcast, SoundMode::Off]
-                            .into_iter()
-                            .map(|mode| {
-                                let selected = self.state.sound_mode == mode;
-                                self.pill_button(
-                                    SharedString::from(format!("sound-mode-{mode:?}")),
-                                    mode.label(),
-                                    selected,
-                                    false,
-                                    pal,
-                                    move |this, _, _, cx| {
-                                        this.state.sound_mode = mode;
-                                        this.run_command(
-                                            format!("Sound Mode → {}", mode.label()),
-                                            move |c| c.set_sound_mode(mode),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                )
-                            }),
-                    ),
-                )
-                .when(caps.bass_boost, |el| {
-                    el.child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .pt_2p5()
-                            .border_t_1()
-                            .border_color(pal.border)
-                            .child(
-                                v_flex()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(pal.fg)
-                                            .child("Bass Boost"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(pal.muted)
-                                            .child("Hardware low-frequency shelf boost"),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("bass-boost-sw")
-                                    .checked(self.state.bass_boost)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        let enabled = *checked;
-                                        this.state.bass_boost = enabled;
-                                        this.run_command(
-                                            format!(
-                                                "Bass Boost {}",
-                                                if enabled { "enabled" } else { "disabled" }
-                                            ),
-                                            move |c| c.set_bass_boost(enabled),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                }),
-        );
-
-        if caps.spatial_audio {
-            bottom_row = bottom_row.child(
-                self.glass_card(pal)
-                    .flex_1()
-                    .border_color(if self.state.immersive_audio {
-                        pal.spatial.opacity(0.45)
-                    } else {
-                        pal.border
-                    })
-                    .child(self.section_heading(
-                        "Spatial Audio",
-                        "3D soundstage & head tracking (MOMENTUM 5 / MTW 5)",
-                        pal,
-                    ))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(pal.fg)
-                                    .child("Immersive Audio"),
-                            )
-                            .child(
-                                Switch::new("immersive-audio-sw")
-                                    .checked(self.state.immersive_audio)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        let enabled = *checked;
-                                        this.state.immersive_audio = enabled;
-                                        if !enabled {
-                                            this.state.head_tracking = false;
-                                        }
-                                        this.run_command(
-                                            format!(
-                                                "Immersive Audio {}",
-                                                if enabled { "enabled" } else { "disabled" }
-                                            ),
-                                            move |c| c.set_immersive_audio(enabled),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                    .when(caps.head_tracking, |el| {
-                        el.child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
-                                .pt_2p5()
-                                .border_t_1()
-                                .border_color(pal.border)
-                                .child(
-                                    v_flex()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_medium()
-                                                .text_color(pal.fg)
-                                                .child("Head Tracking"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(pal.muted)
-                                                .child("Requires Immersive Audio"),
-                                        ),
-                                )
-                                .child(
-                                    Switch::new("head-tracking-sw")
-                                        .checked(self.state.head_tracking)
-                                        .disabled(!self.state.immersive_audio)
-                                        .on_change(cx.listener(|this, checked, _, cx| {
-                                            let enabled = *checked;
-                                            this.state.head_tracking = enabled;
-                                            this.run_command(
-                                                format!(
-                                                    "Head Tracking {}",
-                                                    if enabled { "enabled" } else { "disabled" }
-                                                ),
-                                                move |c| c.set_head_tracking(enabled),
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                    }),
-            );
-        }
-
-        page.child(bottom_row)
-    }
-
-    fn render_toggle_row(
-        &self,
-        id: &'static str,
-        title: &'static str,
-        desc: &'static str,
-        checked: bool,
-        pal: Palette,
-        on_change: impl Fn(&mut Self, &bool, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .py_2p5()
-            .border_b_1()
-            .border_color(pal.border)
-            .child(
-                v_flex()
-                    .child(div().text_sm().font_medium().text_color(pal.fg).child(title))
-                    .child(div().text_xs().text_color(pal.muted).child(desc)),
-            )
-            .child(
-                Switch::new(id)
-                    .checked(checked)
-                    .on_change(cx.listener(on_change)),
-            )
-    }
-
-    fn render_controls_page(
-        &self,
-        content_w: f32,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let caps = self.state.capabilities.clone();
-
-        let mut left_col = self.glass_card(pal).flex_1().child(self.section_heading(
-            "Sensors & Gestures",
-            "Touch surfaces, wear detection, and battery longevity",
-            pal,
-        ));
-
-        if caps.touch_controls {
-            left_col = left_col.child(self.render_toggle_row(
-                "touch-controls-sw",
-                "Touch Controls",
-                "Enable earcup / earbud touch gestures",
-                self.state.touch_controls_enabled,
-                pal,
-                |this, checked, _, cx| {
-                    let enabled = *checked;
-                    this.state.touch_controls_enabled = enabled;
-                    this.run_command(
-                        format!(
-                            "Touch Controls {}",
-                            if enabled { "enabled" } else { "locked" }
-                        ),
-                        move |c| c.set_touch_controls(enabled),
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        }
-
-        if caps.on_head_detection {
-            left_col = left_col.child(self.render_toggle_row(
-                "on-head-sw",
-                "On-Head Detection",
-                "Detect when headset is worn or removed",
-                self.state.on_head_detection,
-                pal,
-                |this, checked, _, cx| {
-                    let enabled = *checked;
-                    this.state.on_head_detection = enabled;
-                    this.run_command(
-                        format!(
-                            "On-Head Detection {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        ),
-                        move |c| c.set_on_head_detection(enabled),
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        }
-
-        if caps.smart_pause {
-            left_col = left_col.child(self.render_toggle_row(
-                "smart-pause-sw",
-                "Smart Pause",
-                "Pause media automatically when removed",
-                self.state.smart_pause,
-                pal,
-                |this, checked, _, cx| {
-                    let enabled = *checked;
-                    this.state.smart_pause = enabled;
-                    this.run_command(
-                        format!(
-                            "Smart Pause {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        ),
-                        move |c| c.set_smart_pause(enabled),
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        }
-
-        if caps.battery_protection {
-            left_col = left_col.child(self.render_toggle_row(
-                "battery-prot-sw",
-                "Battery Protection (80%)",
-                "Limit max charge to preserve battery health",
-                self.state.battery_protection,
-                pal,
-                |this, checked, _, cx| {
-                    let enabled = *checked;
-                    this.state.battery_protection = enabled;
-                    this.run_command(
-                        format!(
-                            "Battery Protection {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        ),
-                        move |c| c.set_battery_protection(enabled),
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        }
-
-        let mut right_col = self.glass_card(pal).flex_1().child(self.section_heading(
-            "Calls, Power & Prompts",
-            "Call comfort, sidetone, standby timer, and voice prompts",
-            pal,
-        ));
-
-        if caps.auto_answer {
-            right_col = right_col.child(self.render_toggle_row(
-                "auto-answer-sw",
-                "Auto-Answer Calls",
-                "Answer incoming calls when putting on headset",
-                self.state.auto_answer,
-                pal,
-                |this, checked, _, cx| {
-                    let enabled = *checked;
-                    this.state.auto_answer = enabled;
-                    this.run_command(
-                        format!(
-                            "Auto-Answer {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        ),
-                        move |c| c.set_auto_answer(enabled),
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        }
-
-        if caps.comfort_call {
-            right_col = right_col.child(self.render_toggle_row(
-                "comfort-call-sw",
-                "Comfort Calls",
-                "Natural vocal soundstage during calls",
-                self.state.comfort_call,
-                pal,
-                |this, checked, _, cx| {
-                    let enabled = *checked;
-                    this.state.comfort_call = enabled;
-                    this.run_command(
-                        format!(
-                            "Comfort Calls {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        ),
-                        move |c| c.set_comfort_call(enabled),
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        }
-
-        let auto_off_options = [
-            (0u16, "Never"),
-            (900, "15m"),
-            (1800, "30m"),
-            (3600, "60m"),
-        ];
-        right_col = right_col.child(
-            v_flex()
-                .gap_2()
-                .pt_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(pal.muted)
-                        .child("Auto Power Off"),
-                )
-                .child(h_flex().flex_wrap().gap_1p5().children(
-                    auto_off_options.into_iter().map(|(sec, label)| {
-                        let selected = self.state.auto_power_off_sec == sec;
-                        self.pill_button(
-                            SharedString::from(format!("auto-off-{sec}")),
-                            label,
-                            selected,
-                            false,
-                            pal,
-                            move |this, _, _, cx| {
-                                this.state.auto_power_off_sec = sec;
-                                this.run_command(
-                                    format!("Auto Power Off → {label}"),
-                                    move |c| c.set_auto_power_off(sec),
-                                    cx,
-                                );
-                            },
-                            cx,
-                        )
-                    }),
-                )),
-        );
-
-        right_col = right_col.child(
-            v_flex()
-                .gap_2()
-                .pt_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(pal.muted)
-                        .child("Tone & Voice Prompts"),
-                )
-                .child(h_flex().flex_wrap().gap_1p5().children(
-                    [
-                        AudioPromptMode::Off,
-                        AudioPromptMode::TonesOnly,
-                        AudioPromptMode::TonesAndVoice,
-                    ]
-                    .into_iter()
-                    .map(|mode| {
-                        let selected = self.state.audio_prompt_mode == mode;
-                        self.pill_button(
-                            SharedString::from(format!("prompt-{mode:?}")),
-                            mode.label(),
-                            selected,
-                            false,
-                            pal,
-                            move |this, _, _, cx| {
-                                this.state.audio_prompt_mode = mode;
-                                this.run_command(
-                                    format!("Audio Prompts → {}", mode.label()),
-                                    move |c| c.set_audio_prompt_mode(mode),
-                                    cx,
-                                );
-                            },
-                            cx,
-                        )
-                    }),
-                )),
-        );
-
-        if caps.sidetone {
-            let sidetone_levels = [(0u8, "Off"), (1, "Low"), (2, "Mid"), (3, "High")];
-            right_col = right_col.child(
-                v_flex()
-                    .gap_2()
-                    .pt_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(pal.muted)
-                            .child("Call Sidetone"),
-                    )
-                    .child(h_flex().flex_wrap().gap_1p5().children(
-                        sidetone_levels.into_iter().map(|(lvl, label)| {
-                            let selected = self.state.sidetone == lvl;
-                            self.pill_button(
-                                SharedString::from(format!("sidetone-{lvl}")),
-                                label,
-                                selected,
-                                false,
-                                pal,
-                                move |this, _, _, cx| {
-                                    this.state.sidetone = lvl;
-                                    this.run_command(
-                                        format!("Sidetone → {label}"),
-                                        move |c| c.set_sidetone(lvl),
-                                        cx,
-                                    );
-                                },
-                                cx,
-                            )
-                        }),
-                    )),
-            );
-        }
-
-        if content_w >= 680.0 {
-            h_flex()
-                .w_full()
-                .gap_4()
-                .items_start()
-                .child(left_col)
-                .child(right_col)
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_4()
-                .child(left_col)
-                .child(right_col)
-                .into_any_element()
-        }
-    }
-
-    fn render_connections_page(
-        &self,
-        content_w: f32,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let sim_models = [
-            (DeviceModel::Momentum5, "Over-Ear · Spatial + FW 6.21"),
-            (DeviceModel::MomentumTrueWireless5, "Earbuds · aptX Lossless"),
-            (DeviceModel::Momentum4, "Over-Ear · Classic FW 3.38"),
-            (DeviceModel::AccentumPlus, "Over-Ear · Adaptive ANC"),
-        ];
-
-        let mut bt_card = self
-            .glass_card(pal)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(self.section_heading(
-                        "Bluetooth RFCOMM Devices",
-                        "Local BlueZ discovery — connects directly over GAIA v3",
-                        pal,
-                    ))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .max_w(px(220.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .bg(pal.card_sunken)
-                                    .text_xs()
-                                    .text_color(pal.muted)
-                                    .child(self.state.transport_info.clone()),
-                            )
-                            .child(self.pill_button(
-                                "scan-bt-btn".into(),
-                                "Scan Devices",
-                                true,
-                                false,
-                                pal,
-                                |this, _, window, cx| {
-                                    this.scan_bluetooth(window, cx);
-                                },
-                                cx,
-                            )),
-                    ),
-            );
-
-        if self.discovered.is_empty() {
-            bt_card = bt_card.child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(pal.card_sunken)
-                    .border_1()
-                    .border_color(pal.border)
-                    .text_xs()
-                    .text_color(pal.muted)
-                    .child("No paired or connected Bluetooth devices found via bluetoothctl. Pair your Sennheiser headset in system Bluetooth settings, then click Scan Devices."),
-            );
-        } else {
-            for dev in &self.discovered {
-                let mac = dev.mac.clone();
-                bt_card = bt_card.child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(if dev.is_likely_sennheiser {
-                            pal.amber.opacity(0.45)
-                        } else {
-                            pal.border
-                        })
-                        .bg(pal.card_sunken)
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(pal.fg)
-                                                .child(dev.name.clone()),
-                                        )
-                                        .when(dev.is_likely_sennheiser, |el| {
-                                            el.child(Tag::warning().small().child("Sennheiser"))
-                                        })
-                                        .when(dev.connected, |el| {
-                                            el.child(Tag::success().small().child("Connected"))
-                                        }),
-                                )
-                                .child(div().text_xs().text_color(pal.dim).child(dev.mac.clone())),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("connect-{mac}")))
-                                .small()
-                                .primary()
-                                .label("Connect")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.connect_bluetooth(mac.clone(), window, cx);
-                                })),
-                        ),
-                );
-            }
-        }
-
-        let mut sim_tiles: Vec<AnyElement> = sim_models
-            .into_iter()
-            .map(|(model, desc)| {
-                let active = self.state.simulated && self.state.model == model;
-                div()
-                    .id(SharedString::from(format!("sim-card-{model:?}")))
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(if active {
-                        pal.amber.opacity(0.65)
-                    } else {
-                        pal.border
-                    })
-                    .bg(if active {
-                        pal.amber.opacity(0.11)
-                    } else {
-                        pal.card_sunken
-                    })
-                    .hover(|s| {
-                        s.bg(if active {
-                            pal.amber.opacity(0.16)
-                        } else {
-                            pal.card_elevated
-                        })
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.connect_simulator(model, window, cx);
-                    }))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(if active { pal.amber } else { pal.fg })
-                                    .child(model.display_name()),
-                            )
-                            .child(div().text_xs().text_color(pal.muted).child(desc)),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let sim_grid: AnyElement = if content_w >= 700.0 {
-            h_flex()
-                .w_full()
-                .gap_2p5()
-                .children(sim_tiles)
-                .into_any_element()
-        } else {
-            let row2 = sim_tiles.split_off(2);
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(h_flex().w_full().gap_2().children(sim_tiles))
-                .child(h_flex().w_full().gap_2().children(row2))
-                .into_any_element()
-        };
-
-        let sim_card = self
-            .glass_card(pal)
-            .child(self.section_heading(
-                "Virtual Headset Simulator",
-                "Preview model-specific capabilities without physical hardware",
-                pal,
-            ))
-            .child(sim_grid);
-
-        let mut mp_card = self.glass_card(pal).child(self.section_heading(
-            "Headset Multipoint List",
-            "Paired hosts reported by the headset (read-only)",
-            pal,
-        ));
-
-        if self.state.paired_peers.is_empty() {
-            mp_card = mp_card.child(
-                div()
-                    .text_xs()
-                    .text_color(pal.muted)
-                    .child("No paired devices reported."),
-            );
-        } else {
-            for peer in &self.state.paired_peers {
-                mp_card = mp_card.child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(pal.border)
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(pal.fg)
-                                .child(peer.name.clone()),
-                        )
-                        .child(if peer.connected {
-                            Tag::success().small().child("Active")
-                        } else {
-                            Tag::secondary().small().child("Paired")
-                        }),
-                );
-            }
-        }
-
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(bt_card)
-            .child(sim_card)
-            .child(mp_card)
-    }
 }
 
 impl Render for SennheiserApp {
@@ -3297,6 +1711,44 @@ impl Render for SennheiserApp {
         v_flex()
             .size_full()
             .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                if !mods.control && !mods.platform {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "1" => {
+                        this.nav = NavSection::Overview;
+                        cx.notify();
+                    }
+                    "2" => {
+                        this.nav = NavSection::NoiseControl;
+                        cx.notify();
+                    }
+                    "3" => {
+                        this.nav = NavSection::Equalizer;
+                        cx.notify();
+                    }
+                    "4" => {
+                        this.nav = NavSection::Controls;
+                        cx.notify();
+                    }
+                    "5" => {
+                        this.nav = NavSection::Connections;
+                        cx.notify();
+                    }
+                    "r" | "R" => {
+                        this.refresh_state(window, cx);
+                    }
+                    "z" | "Z" => {
+                        if this.nav == NavSection::Equalizer && !this.eq_history.is_empty() {
+                            this.undo_eq(window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }))
             .bg(pal.base)
             .text_color(pal.fg)
             // Unified Kopuz Top Titlebar / Toolbar

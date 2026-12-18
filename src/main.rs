@@ -1,4 +1,7 @@
+mod cli;
+mod desktop;
 mod device;
+mod history;
 mod protocol;
 mod transport;
 mod ui;
@@ -8,6 +11,22 @@ use gpui_kit::*;
 use crate::ui::SennheiserApp;
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse_args(&args) {
+        Ok(Some(opts)) => {
+            if let Err(err) = cli::run(opts) {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    }
+
     tracing_subscriber::fmt::init();
 
     gpui_kit::application().run(|cx| {

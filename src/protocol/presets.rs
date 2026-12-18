@@ -130,3 +130,160 @@ pub fn save_custom_presets(presets: &[EqPreset]) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(&custom)?;
     std::fs::write(path, json)
 }
+
+/// Serializes presets to pretty JSON for sharing/backup.
+pub fn export_presets_json(
+    presets: &[EqPreset],
+    include_builtin: bool,
+) -> Result<String, serde_json::Error> {
+    let subset: Vec<&EqPreset> = presets
+        .iter()
+        .filter(|p| include_builtin || !p.builtin)
+        .collect();
+    serde_json::to_string_pretty(&subset)
+}
+
+/// Imports presets from a JSON array into `existing`, skipping duplicate names (case-insensitive).
+/// Returns the number of newly added presets.
+pub fn import_presets_json(existing: &mut Vec<EqPreset>, json: &str) -> Result<usize, String> {
+    let incoming: Vec<EqPreset> =
+        serde_json::from_str(json).map_err(|e| format!("invalid presets JSON: {e}"))?;
+    let mut added = 0usize;
+    for mut preset in incoming {
+        preset.name = preset.name.trim().to_string();
+        if preset.name.is_empty() || preset.gains.is_empty() {
+            continue;
+        }
+        preset.builtin = false;
+        if !existing
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&preset.name))
+        {
+            existing.push(preset);
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
+fn target_band_centers_hz(target_bands: usize) -> Vec<f32> {
+    match target_bands {
+        5 => vec![63.0, 250.0, 1000.0, 4000.0, 8000.0],
+        8 => vec![63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0],
+        n if n <= 1 => vec![1000.0; n],
+        n => {
+            let lo = 63.0_f32.ln();
+            let hi = 8000.0_f32.ln();
+            (0..n)
+                .map(|i| (lo + (hi - lo) * (i as f32 / (n - 1) as f32)).exp())
+                .collect()
+        }
+    }
+}
+
+/// Parses an AutoEq `GraphicEQ:` text profile and log-interpolates it into `target_bands`
+/// clamped to `[-6.0, 6.0]` dB with `0.5` dB rounding.
+pub fn parse_autoeq_graphic_eq(
+    name: &str,
+    content: &str,
+    target_bands: usize,
+) -> Result<EqPreset, String> {
+    let line = content
+        .lines()
+        .find_map(|l| {
+            let trimmed = l.trim();
+            trimmed
+                .strip_prefix("GraphicEQ:")
+                .or_else(|| trimmed.strip_prefix("graphiceq:"))
+        })
+        .ok_or_else(|| "no 'GraphicEQ:' line found in AutoEq file".to_string())?;
+
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    for pair in line.split(';') {
+        let mut parts = pair.split_whitespace();
+        let (Some(f_str), Some(g_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(freq), Ok(gain)) = (f_str.parse::<f32>(), g_str.parse::<f32>())
+            && freq > 0.0
+        {
+            points.push((freq, gain));
+        }
+    }
+
+    if points.is_empty() {
+        return Err("AutoEq GraphicEQ line contains no valid frequency/gain pairs".into());
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let centers = target_band_centers_hz(target_bands);
+    let gains = centers
+        .into_iter()
+        .map(|target_hz| {
+            let val = if target_hz <= points[0].0 {
+                points[0].1
+            } else if target_hz >= points[points.len() - 1].0 {
+                points[points.len() - 1].1
+            } else {
+                let mut interpolated = points[0].1;
+                for w in points.windows(2) {
+                    let (f0, g0) = w[0];
+                    let (f1, g1) = w[1];
+                    if target_hz >= f0 && target_hz <= f1 {
+                        let t = (target_hz.ln() - f0.ln()) / (f1.ln() - f0.ln()).max(f32::EPSILON);
+                        interpolated = g0 + t * (g1 - g0);
+                        break;
+                    }
+                }
+                interpolated
+            };
+            ((val * 2.0).round() / 2.0).clamp(-6.0, 6.0)
+        })
+        .collect();
+
+    Ok(EqPreset {
+        name: name.trim().to_string(),
+        gains,
+        builtin: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_and_import_presets_roundtrip() {
+        let presets = vec![
+            EqPreset {
+                name: "Neutral".into(),
+                gains: vec![0.0; 5],
+                builtin: true,
+            },
+            EqPreset {
+                name: "Late Night".into(),
+                gains: vec![1.5, 0.5, 0.0, -0.5, -1.0],
+                builtin: false,
+            },
+        ];
+
+        let json = export_presets_json(&presets, false).unwrap();
+        let mut target = builtin_presets();
+        let added = import_presets_json(&mut target, &json).unwrap();
+        assert_eq!(added, 1);
+        assert!(target.iter().any(|p| p.name == "Late Night" && !p.builtin));
+
+        // Importing again skips duplicates
+        let added_again = import_presets_json(&mut target, &json).unwrap();
+        assert_eq!(added_again, 0);
+    }
+
+    #[test]
+    fn parses_autoeq_graphic_eq_profile() {
+        let sample = "GraphicEQ: 63 2.0; 250 1.0; 1000 0.0; 4000 -1.5; 8000 -2.0; 16000 -1.0\n";
+        let preset = parse_autoeq_graphic_eq("Harman", sample, 5).unwrap();
+        assert_eq!(preset.name, "Harman");
+        assert!(!preset.builtin);
+        assert_eq!(preset.gains, vec![2.0, 1.0, 0.0, -1.5, -2.0]);
+    }
+}
