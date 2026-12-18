@@ -42,6 +42,21 @@ enum NavSection {
 }
 
 impl NavSection {
+    /// Initial tab, overridable via `SENNHEISER_CONTROL_TAB` (overview|noise|eq|controls|connections).
+    fn from_env() -> Self {
+        match std::env::var("SENNHEISER_CONTROL_TAB")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "noise" | "noise-control" | "anc" => Self::NoiseControl,
+            "eq" | "equalizer" => Self::Equalizer,
+            "controls" => Self::Controls,
+            "connections" => Self::Connections,
+            _ => Self::Overview,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
@@ -301,7 +316,7 @@ impl SennheiserApp {
         let mut app = Self {
             client,
             state,
-            nav: NavSection::Overview,
+            nav: NavSection::from_env(),
             presets,
             discovered: Vec::new(),
             status_message: "Scanning Bluetooth headsets...".into(),

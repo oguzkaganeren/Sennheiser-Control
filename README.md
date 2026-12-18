@@ -8,11 +8,22 @@ Inspired by and incorporating verified GAIA v3 protocol findings from:
 
 ## Screenshots
 
-### Overview (Live MOMENTUM 5 over Bluetooth RFCOMM)
-![Overview](screens/Screenshot_20261201_221605.png)
+### Overview
+![Overview](screens/overview.png)
 
-### Parametric Equalizer Studio (8-Band MOMENTUM 5)
-![Equalizer](screens/Screenshot_20261201_221643.png)
+### Noise Control
+![Noise Control](screens/noise.png)
+
+### Parametric Equalizer Studio (A/B compare, Undo, presets)
+![Equalizer](screens/eq.png)
+
+### Controls & Device (incl. Desktop Notifications)
+![Controls & Device](screens/controls.png)
+
+### Connections
+![Connections](screens/connections.png)
+
+> Screenshots are captured from the built-in MOMENTUM 5 simulator. Regenerate them on KDE with `scripts/capture-screens.sh` (uses Spectacle; set `SENNHEISER_CONTROL_TAB=overview|noise|eq|controls|connections` to open the app on a specific tab).
 
 ## Supported Models
 

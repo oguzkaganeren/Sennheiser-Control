@@ -306,8 +306,8 @@ impl SennheiserApp {
         }
 
         let notifications_on = self.notifier.is_enabled();
-        right_col = right_col.child(
-            self.glass_card(pal)
+        // Standalone card (not nested in a column card), stacked under the shorter left column.
+        let desktop_card = self.glass_card(pal)
                 .child(self.section_heading(
                     "Desktop Integration",
                     "Linux notifications for low battery, full charge, and codec changes",
@@ -330,15 +330,21 @@ impl SennheiserApp {
                         cx.notify();
                     },
                     cx,
-                )),
-        );
+                ));
 
         if content_w >= 680.0 {
             h_flex()
                 .w_full()
                 .gap_4()
                 .items_start()
-                .child(left_col)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_4()
+                        .child(left_col)
+                        .child(desktop_card),
+                )
                 .child(right_col)
                 .into_any_element()
         } else {
@@ -347,6 +353,7 @@ impl SennheiserApp {
                 .gap_4()
                 .child(left_col)
                 .child(right_col)
+                .child(desktop_card)
                 .into_any_element()
         }
     }
