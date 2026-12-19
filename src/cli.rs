@@ -41,6 +41,14 @@ pub enum CliCommand {
     BackupExport { path: Option<String> },
     BackupImport { path: String },
     Autostart { action: AutostartAction },
+    Completions { shell: ShellKind },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +203,7 @@ COMMANDS:
   backup export [file]                    Export settings, presets & device state
   backup import <file>                    Restore settings, presets & device state
   autostart <on|off|status>               Manage XDG desktop autostart entry
+  completions <bash|zsh|fish>             Print shell completion script
   help                                    Show this help message
 
 OPTIONS:
@@ -428,6 +437,23 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 ));
             }
         },
+        "completions" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
+            Some("bash") => CliCommand::Completions {
+                shell: ShellKind::Bash,
+            },
+            Some("zsh") => CliCommand::Completions {
+                shell: ShellKind::Zsh,
+            },
+            Some("fish") => CliCommand::Completions {
+                shell: ShellKind::Fish,
+            },
+            Some(other) => {
+                return Err(format!(
+                    "unknown shell '{other}' (expected: bash, zsh, fish)"
+                ));
+            }
+            None => return Err("missing shell name (expected: bash, zsh, fish)".into()),
+        },
         other => return Err(format!("unknown command '{other}' (try --help)")),
     };
 
@@ -462,9 +488,93 @@ fn connect_cli_client(simulate: Option<DeviceModel>) -> Result<(HeadsetClient, H
     Ok((client, state))
 }
 
+pub fn generate_completions(shell: ShellKind) -> &'static str {
+    match shell {
+        ShellKind::Bash => {
+            "\
+_sennheiser_control() {
+    local cur prev
+    cur=\"${COMP_WORDS[COMP_CWORD]}\"
+    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"
+    local cmds=\"status anc shortcuts eq bass spatial battery-history backup autostart completions help\"
+    case \"$prev\" in
+        anc) COMPREPLY=( $(compgen -W \"adaptive custom transparency off cycle\" -- \"$cur\") ); return 0 ;;
+        eq) COMPREPLY=( $(compgen -W \"list get set export import import-autoeq\" -- \"$cur\") ); return 0 ;;
+        bass|spatial) COMPREPLY=( $(compgen -W \"on off\" -- \"$cur\") ); return 0 ;;
+        backup) COMPREPLY=( $(compgen -W \"export import\" -- \"$cur\") ); return 0 ;;
+        autostart) COMPREPLY=( $(compgen -W \"on off status\" -- \"$cur\") ); return 0 ;;
+        completions) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return 0 ;;
+        --simulate) COMPREPLY=( $(compgen -W \"m5 mtw5 m4 accentum\" -- \"$cur\") ); return 0 ;;
+    esac
+    if [[ \"$cur\" == -* ]]; then
+        COMPREPLY=( $(compgen -W \"--simulate --json --waybar --watch --csv --help\" -- \"$cur\") )
+        return 0
+    fi
+    COMPREPLY=( $(compgen -W \"$cmds\" -- \"$cur\") )
+}
+complete -F _sennheiser_control sennheiser-control
+"
+        }
+        ShellKind::Zsh => {
+            "\
+#compdef sennheiser-control
+_sennheiser_control() {
+  local -a commands
+  commands=(
+    'status:Show or stream headset status'
+    'anc:Switch or cycle noise control mode'
+    'shortcuts:Show global hotkey snippets'
+    'eq:Manage equalizer presets'
+    'bass:Toggle Bass Boost'
+    'spatial:Toggle Immersive / Spatial Audio'
+    'battery-history:Show recorded battery history'
+    'backup:Export or restore settings and presets'
+    'autostart:Manage XDG desktop autostart entry'
+    'completions:Print shell completion script'
+    'help:Show help message'
+  )
+  _arguments '1:command:->cmd' '*::args:->args' '--simulate[Run against simulated headset]:model:(m5 mtw5 m4 accentum)'
+  case $state in
+    cmd) _describe 'command' commands ;;
+    args)
+      case $words[1] in
+        anc) _values 'mode' adaptive custom transparency off cycle ;;
+        eq) _values 'subcommand' list get set export import import-autoeq ;;
+        bass|spatial) _values 'state' on off ;;
+        backup) _values 'action' export import ;;
+        autostart) _values 'action' on off status ;;
+        completions) _values 'shell' bash zsh fish ;;
+      esac
+      ;;
+  esac
+}
+_sennheiser_control
+"
+        }
+        ShellKind::Fish => {
+            "\
+complete -c sennheiser-control -f
+complete -c sennheiser-control -l simulate -r -a 'm5 mtw5 m4 accentum' -d 'Run against simulated headset'
+complete -c sennheiser-control -s h -l help -d 'Show help message'
+complete -c sennheiser-control -n '__fish_use_subcommand' -a 'status anc shortcuts eq bass spatial battery-history backup autostart completions help'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from anc' -a 'adaptive custom transparency off cycle'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from eq' -a 'list get set export import import-autoeq'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from bass spatial' -a 'on off'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from backup' -a 'export import'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from autostart' -a 'on off status'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
+"
+        }
+    }
+}
+
 pub fn run(opts: CliOptions) -> Result<(), String> {
     if matches!(opts.command, CliCommand::Help) {
         print_help();
+        return Ok(());
+    }
+    if let CliCommand::Completions { shell } = opts.command {
+        print!("{}", generate_completions(shell));
         return Ok(());
     }
 
@@ -886,7 +996,8 @@ Shortcut: Meta+Shift+N"
         | CliCommand::BackupExport { .. }
         | CliCommand::BackupImport { .. }
         | CliCommand::Autostart { .. }
-        | CliCommand::Shortcuts => unreachable!(),
+        | CliCommand::Shortcuts
+        | CliCommand::Completions { .. } => unreachable!(),
     }
 
     Ok(())
@@ -999,5 +1110,20 @@ mod tests {
         assert!(parse_args(&args(&["--unknown"])).is_err());
         assert!(parse_args(&args(&["anc", "turbo"])).is_err());
         assert!(parse_args(&args(&["bass", "maybe"])).is_err());
+        assert!(parse_args(&args(&["completions", "powershell"])).is_err());
+    }
+
+    #[test]
+    fn parses_and_generates_shell_completions() {
+        let bash = parse_args(&args(&["completions", "bash"])).unwrap().unwrap();
+        assert_eq!(
+            bash.command,
+            CliCommand::Completions {
+                shell: ShellKind::Bash
+            }
+        );
+        assert!(generate_completions(ShellKind::Bash).contains("complete -F _sennheiser_control"));
+        assert!(generate_completions(ShellKind::Zsh).contains("#compdef sennheiser-control"));
+        assert!(generate_completions(ShellKind::Fish).contains("complete -c sennheiser-control"));
     }
 }
