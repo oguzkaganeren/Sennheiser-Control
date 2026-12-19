@@ -44,7 +44,7 @@ The app detects the connected headset via GAIA `0x1206` (Model ID) and `0x1201` 
 - **PipeWire automation** — live BlueZ codec detection, automatic ANC switching during microphone use, and per-app ANC/EQ rules (via `pw-dump`).
 - **Time-based scheduler** — automatic noise mode switching by local time windows (including overnight windows).
 - **Desktop notifications** — connect/disconnect, low battery, battery protection, and codec change alerts via D-Bus (with `notify-send` fallback).
-- **GAIA packet inspector & read-only firmware status** — inspect recent `TX`/`RX`/`BLK` frames in-app and compare firmware versions without any OTA risk.
+- **GAIA packet inspector & read-only firmware status** — inspect recent `TX`/`RX`/`BLK` frames in-app, export them as `gaia-packets.json`, and compare firmware versions without any OTA risk.
 - **Localization (EN / TR)** — switch between English and Turkish across the interface.
 
 ### CLI Quick Examples
@@ -56,6 +56,7 @@ sennheiser-control anc cycle
 sennheiser-control eq import-autoeq harman.txt "Harman"
 sennheiser-control battery-history --csv
 sennheiser-control backup export backup.json
+sennheiser-control completions zsh > ~/.zfunc/_sennheiser-control
 sennheiser-control --simulate m5 status
 ```
 
