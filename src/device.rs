@@ -1,5 +1,5 @@
 use crate::protocol::commands::*;
-use crate::protocol::gaia::VENDOR_SENNHEISER;
+use crate::protocol::gaia::{ProtocolError, VENDOR_SENNHEISER};
 use crate::protocol::models::{DeviceCapabilities, DeviceModel};
 use crate::transport::{GaiaTransport, TransportError};
 
@@ -510,6 +510,29 @@ impl HeadsetClient {
 
     // ---- Write operations ----
 
+    fn set_anc_mode_value(
+        &mut self,
+        mode_id: u8,
+        value: u8,
+        current_table: &AncModeTable,
+    ) -> Result<(), TransportError> {
+        let payload = current_table.encode_updated(mode_id, value);
+        match self.send(CMD_SET_ANC_MODE, &payload) {
+            Ok(_) => Ok(()),
+            Err(TransportError::Protocol(ProtocolError::DeviceRejected {
+                cmd: CMD_SET_ANC_MODE,
+                code: Some(0x05),
+            })) if payload.len() > 2 => {
+                // Some firmware revisions (e.g. MOMENTUM 5 FW 6.21.5) return the full
+                // pair table from 0x1A01 but reject multi-pair writes on 0x1A00 with 0x05;
+                // retry with just the updated (mode_id, value) pair.
+                self.send(CMD_SET_ANC_MODE, &[mode_id, value])?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn set_noise_mode(
         &mut self,
         mode: NoiseMode,
@@ -519,14 +542,12 @@ impl HeadsetClient {
             NoiseMode::AdaptiveAnc => {
                 let _ = self.send(CMD_SET_TRANSPARENCY_STATUS, &[0]);
                 self.send(CMD_SET_ANC_ENABLED, &[1])?;
-                let payload = current_table.encode_updated(ANC_MODE_ID_ADAPTIVE, 1);
-                self.send(CMD_SET_ANC_MODE, &payload)?;
+                self.set_anc_mode_value(ANC_MODE_ID_ADAPTIVE, 1, current_table)?;
             }
             NoiseMode::CustomAnc => {
                 let _ = self.send(CMD_SET_TRANSPARENCY_STATUS, &[0]);
                 self.send(CMD_SET_ANC_ENABLED, &[1])?;
-                let payload = current_table.encode_updated(ANC_MODE_ID_ADAPTIVE, 0);
-                self.send(CMD_SET_ANC_MODE, &payload)?;
+                self.set_anc_mode_value(ANC_MODE_ID_ADAPTIVE, 0, current_table)?;
             }
             NoiseMode::Transparency => {
                 self.send(CMD_SET_ANC_ENABLED, &[1])?;
@@ -555,9 +576,7 @@ impl HeadsetClient {
         mode: AntiWindMode,
         current_table: &AncModeTable,
     ) -> Result<(), TransportError> {
-        let payload = current_table.encode_updated(ANC_MODE_ID_ANTI_WIND, mode as u8);
-        self.send(CMD_SET_ANC_MODE, &payload)?;
-        Ok(())
+        self.set_anc_mode_value(ANC_MODE_ID_ANTI_WIND, mode as u8, current_table)
     }
 
     pub fn set_transparency_pause(&mut self, enabled: bool) -> Result<(), TransportError> {
@@ -714,5 +733,46 @@ mod tests {
             client.set_bass_boost(true),
             Err(TransportError::Timeout(_))
         ));
+    }
+
+    struct SinglePairAncTransport {
+        sent: Vec<(u16, Vec<u8>)>,
+    }
+
+    impl GaiaTransport for SinglePairAncTransport {
+        fn exchange(
+            &mut self,
+            vendor: u16,
+            command: u16,
+            payload: &[u8],
+        ) -> Result<crate::protocol::gaia::GaiaFrame, TransportError> {
+            self.sent.push((command, payload.to_vec()));
+            if command == CMD_SET_ANC_MODE && payload.len() > 2 {
+                return Err(TransportError::Protocol(ProtocolError::DeviceRejected {
+                    cmd: command,
+                    code: Some(0x05),
+                }));
+            }
+            Ok(crate::protocol::gaia::GaiaFrame {
+                vendor,
+                command: command | 0x0100,
+                payload: vec![],
+            })
+        }
+
+        fn description(&self) -> String {
+            "Single-pair ANC test transport".into()
+        }
+
+        fn is_simulated(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn anc_mode_falls_back_to_single_pair_on_error_5() {
+        let mut client = HeadsetClient::new(Box::new(SinglePairAncTransport { sent: Vec::new() }));
+        let table = AncModeTable::decode(&[0x01, 0x01, 0x03, 0x01, 0x02, 0x00]).unwrap();
+        client.set_noise_mode(NoiseMode::CustomAnc, &table).unwrap();
     }
 }
