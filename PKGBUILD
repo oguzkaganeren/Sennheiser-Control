@@ -24,7 +24,9 @@ makedepends=(
   'pkgconf'
 )
 optdepends=(
-  'bluez-utils: Bluetooth device discovery via bluetoothctl'
+  'bluez-utils: fallback Bluetooth discovery via bluetoothctl if BlueZ D-Bus is unavailable'
+  'libnotify: fallback desktop notifications via notify-send if session D-Bus is unavailable'
+  'pipewire: live BlueZ codec readout and per-app ANC/EQ automation via pw-dump'
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")

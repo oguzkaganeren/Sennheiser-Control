@@ -11,6 +11,19 @@ pub struct ScheduleRule {
     pub end_hour: u8,
     pub end_minute: u8,
     pub noise_mode: String,
+    /// Optional weekday filter using POSIX `tm_wday` (0 = Sunday .. 6 = Saturday). Empty = every day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<u8>,
+    /// Optional EQ preset applied when entering this window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleMatch {
+    pub noise_mode: NoiseMode,
+    pub eq_preset: Option<String>,
+    pub rule_name: String,
 }
 
 pub fn default_schedule_rules() -> Vec<ScheduleRule> {
@@ -22,6 +35,8 @@ pub fn default_schedule_rules() -> Vec<ScheduleRule> {
             end_hour: 17,
             end_minute: 0,
             noise_mode: "adaptive".into(),
+            days: Vec::new(),
+            eq_preset: None,
         },
         ScheduleRule {
             name: "Evening Ambient".into(),
@@ -30,18 +45,31 @@ pub fn default_schedule_rules() -> Vec<ScheduleRule> {
             end_hour: 23,
             end_minute: 0,
             noise_mode: "transparency".into(),
+            days: Vec::new(),
+            eq_preset: None,
         },
     ]
 }
 
-/// Returns the current local `(hour, minute)` using POSIX `localtime_r`.
-pub fn current_local_hm() -> (u8, u8) {
+/// Returns the current local `(weekday, hour, minute)` using POSIX `localtime_r` (`weekday`: 0=Sun..6=Sat).
+pub fn current_local_day_hm() -> (u8, u8, u8) {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm = std::mem::zeroed::<libc::tm>();
         libc::localtime_r(&now, &mut tm);
-        (tm.tm_hour.clamp(0, 23) as u8, tm.tm_min.clamp(0, 59) as u8)
+        (
+            tm.tm_wday.clamp(0, 6) as u8,
+            tm.tm_hour.clamp(0, 23) as u8,
+            tm.tm_min.clamp(0, 59) as u8,
+        )
     }
+}
+
+pub fn rule_matches_schedule(rule: &ScheduleRule, weekday: u8, hour: u8, minute: u8) -> bool {
+    if !rule.days.is_empty() && !rule.days.contains(&weekday) {
+        return false;
+    }
+    rule_matches_time(rule, hour, minute)
 }
 
 pub fn rule_matches_time(rule: &ScheduleRule, hour: u8, minute: u8) -> bool {
@@ -66,18 +94,21 @@ pub struct ScheduleEvaluator {
 }
 
 impl ScheduleEvaluator {
-    pub fn evaluate(
+    pub fn evaluate_at(
         &mut self,
         enabled: bool,
         rules: &[ScheduleRule],
+        weekday: u8,
         hour: u8,
         minute: u8,
-    ) -> Option<(NoiseMode, String)> {
+    ) -> Option<ScheduleMatch> {
         if !enabled {
             self.last_rule_name = None;
             return None;
         }
-        let matched = rules.iter().find(|r| rule_matches_time(r, hour, minute));
+        let matched = rules
+            .iter()
+            .find(|r| rule_matches_schedule(r, weekday, hour, minute));
         match matched {
             Some(rule) => {
                 if self.last_rule_name.as_deref() == Some(rule.name.as_str()) {
@@ -85,13 +116,35 @@ impl ScheduleEvaluator {
                 }
                 let mode = parse_noise_mode_str(&rule.noise_mode)?;
                 self.last_rule_name = Some(rule.name.clone());
-                Some((mode, rule.name.clone()))
+                let eq_preset = rule
+                    .eq_preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                Some(ScheduleMatch {
+                    noise_mode: mode,
+                    eq_preset,
+                    rule_name: rule.name.clone(),
+                })
             }
             None => {
                 self.last_rule_name = None;
                 None
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn evaluate(
+        &mut self,
+        enabled: bool,
+        rules: &[ScheduleRule],
+        hour: u8,
+        minute: u8,
+    ) -> Option<(NoiseMode, String)> {
+        self.evaluate_at(enabled, rules, 1, hour, minute)
+            .map(|m| (m.noise_mode, m.rule_name))
     }
 }
 
@@ -108,6 +161,8 @@ mod tests {
             end_hour: 17,
             end_minute: 0,
             noise_mode: "adaptive".into(),
+            days: Vec::new(),
+            eq_preset: None,
         };
         assert!(rule_matches_time(&day, 9, 0));
         assert!(rule_matches_time(&day, 16, 59));
@@ -120,10 +175,39 @@ mod tests {
             end_hour: 7,
             end_minute: 0,
             noise_mode: "off".into(),
+            days: Vec::new(),
+            eq_preset: None,
         };
         assert!(rule_matches_time(&night, 23, 0));
         assert!(rule_matches_time(&night, 6, 30));
         assert!(!rule_matches_time(&night, 12, 0));
+    }
+
+    #[test]
+    fn filters_by_weekday_and_returns_eq_preset() {
+        let rules = vec![ScheduleRule {
+            name: "Weekday Focus".into(),
+            start_hour: 9,
+            start_minute: 0,
+            end_hour: 17,
+            end_minute: 0,
+            noise_mode: "adaptive".into(),
+            days: vec![1, 2, 3, 4, 5],
+            eq_preset: Some("Podcast".into()),
+        }];
+        let mut eval = ScheduleEvaluator::default();
+
+        // Sunday (0) should not match.
+        assert_eq!(eval.evaluate_at(true, &rules, 0, 10, 0), None);
+        // Monday (1) matches with EQ preset.
+        assert_eq!(
+            eval.evaluate_at(true, &rules, 1, 10, 0),
+            Some(ScheduleMatch {
+                noise_mode: NoiseMode::AdaptiveAnc,
+                eq_preset: Some("Podcast".into()),
+                rule_name: "Weekday Focus".into(),
+            })
+        );
     }
 
     #[test]

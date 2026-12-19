@@ -173,14 +173,17 @@ pub enum PipeWireAction {
 pub struct PipeWireAutomator {
     mic_was_active: bool,
     saved_noise_mode: Option<NoiseMode>,
+    saved_app_noise_mode: Option<NoiseMode>,
+    saved_app_eq_preset: Option<String>,
     last_matched_rule: Option<String>,
 }
 
 impl PipeWireAutomator {
-    pub fn evaluate(
+    pub fn evaluate_with_eq(
         &mut self,
         snap: &PipeWireSnapshot,
         current_noise_mode: NoiseMode,
+        current_eq_preset: Option<&str>,
         auto_mic_transparency: bool,
         auto_app_profiles: bool,
         rules: &[AppProfileRule],
@@ -223,6 +226,8 @@ impl PipeWireAutomator {
         // 2. Per-app EQ/ANC profiles
         if !auto_app_profiles {
             self.last_matched_rule = None;
+            self.saved_app_noise_mode = None;
+            self.saved_app_eq_preset = None;
             return actions;
         }
 
@@ -240,11 +245,15 @@ impl PipeWireAutomator {
                 if self.last_matched_rule.as_deref() == Some(rule.app_pattern.as_str()) {
                     return actions;
                 }
+                let entering_from_idle = self.last_matched_rule.is_none();
                 self.last_matched_rule = Some(rule.app_pattern.clone());
                 let reason = format!("App profile: {}", rule.app_pattern);
                 if let Some(mode_str) = rule.noise_mode.as_deref()
                     && let Some(mode) = crate::dbus::parse_noise_mode_str(mode_str)
                 {
+                    if entering_from_idle && current_noise_mode != mode {
+                        self.saved_app_noise_mode = Some(current_noise_mode);
+                    }
                     actions.push(PipeWireAction::SetNoiseMode {
                         mode,
                         reason: reason.clone(),
@@ -253,18 +262,57 @@ impl PipeWireAutomator {
                 if let Some(preset) = rule.eq_preset.as_deref()
                     && !preset.trim().is_empty()
                 {
+                    let target_preset = preset.trim();
+                    if entering_from_idle
+                        && let Some(prev_eq) = current_eq_preset
+                        && !prev_eq.eq_ignore_ascii_case(target_preset)
+                    {
+                        self.saved_app_eq_preset = Some(prev_eq.to_string());
+                    }
                     actions.push(PipeWireAction::SetEqPreset {
-                        preset: preset.trim().to_string(),
+                        preset: target_preset.to_string(),
                         reason,
                     });
                 }
             }
             None => {
-                self.last_matched_rule = None;
+                if self.last_matched_rule.take().is_some() {
+                    if let Some(prev_mode) = self.saved_app_noise_mode.take() {
+                        actions.push(PipeWireAction::SetNoiseMode {
+                            mode: prev_mode,
+                            reason: "App profile ended — restored mode".into(),
+                        });
+                    }
+                    if let Some(prev_eq) = self.saved_app_eq_preset.take() {
+                        actions.push(PipeWireAction::SetEqPreset {
+                            preset: prev_eq,
+                            reason: "App profile ended — restored EQ".into(),
+                        });
+                    }
+                }
             }
         }
 
         actions
+    }
+
+    #[cfg(test)]
+    pub fn evaluate(
+        &mut self,
+        snap: &PipeWireSnapshot,
+        current_noise_mode: NoiseMode,
+        auto_mic_transparency: bool,
+        auto_app_profiles: bool,
+        rules: &[AppProfileRule],
+    ) -> Vec<PipeWireAction> {
+        self.evaluate_with_eq(
+            snap,
+            current_noise_mode,
+            None,
+            auto_mic_transparency,
+            auto_app_profiles,
+            rules,
+        )
     }
 }
 
@@ -411,5 +459,52 @@ mod tests {
         let targeted = parse_pw_dump_for_mac(json, Some("aa:bb:cc:dd:ee:ff"));
         assert_eq!(targeted.bluez_codec.as_deref(), Some("aptx_adaptive"));
         assert_eq!(targeted.formatted_codec().as_deref(), Some("aptX Adaptive"));
+    }
+
+    #[test]
+    fn automator_restores_mode_and_eq_when_app_profile_ends() {
+        let rules = default_app_profiles();
+        let mut auto = PipeWireAutomator::default();
+
+        let active = PipeWireSnapshot {
+            available: true,
+            active_playback_apps: vec!["Discord".into()],
+            ..Default::default()
+        };
+        let entered = auto.evaluate_with_eq(
+            &active,
+            NoiseMode::AdaptiveAnc,
+            Some("Neutral"),
+            false,
+            true,
+            &rules,
+        );
+        assert_eq!(entered.len(), 2);
+
+        let idle = PipeWireSnapshot {
+            available: true,
+            ..Default::default()
+        };
+        let exited = auto.evaluate_with_eq(
+            &idle,
+            NoiseMode::Transparency,
+            Some("Podcast"),
+            false,
+            true,
+            &rules,
+        );
+        assert_eq!(
+            exited,
+            vec![
+                PipeWireAction::SetNoiseMode {
+                    mode: NoiseMode::AdaptiveAnc,
+                    reason: "App profile ended — restored mode".into(),
+                },
+                PipeWireAction::SetEqPreset {
+                    preset: "Neutral".into(),
+                    reason: "App profile ended — restored EQ".into(),
+                },
+            ]
+        );
     }
 }

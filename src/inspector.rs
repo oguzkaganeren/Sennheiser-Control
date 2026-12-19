@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
+use serde::Serialize;
+
 const MAX_PACKETS: usize = 120;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum PacketDirection {
     Tx,
     Rx,
@@ -20,7 +23,7 @@ impl PacketDirection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PacketEntry {
     pub direction: PacketDirection,
     pub vendor: u16,
@@ -79,13 +82,43 @@ impl PacketLog {
     }
 
     pub fn recent(&self, limit: usize, filter: Option<PacketDirection>) -> Vec<PacketEntry> {
+        self.recent_matching(limit, filter, "")
+    }
+
+    pub fn recent_matching(
+        &self,
+        limit: usize,
+        filter: Option<PacketDirection>,
+        query: &str,
+    ) -> Vec<PacketEntry> {
+        let needle = query
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_ascii_lowercase();
         self.entries
             .iter()
             .rev()
             .filter(|e| filter.is_none_or(|dir| e.direction == dir))
+            .filter(|e| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let cmd_hex = format!("{:04x}", e.command);
+                cmd_hex.contains(&needle)
+                    || e.payload_hex.to_ascii_lowercase().contains(&needle)
+                    || e.note
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+            })
             .take(limit)
             .cloned()
             .collect()
+    }
+
+    pub fn export_json(&self) -> Result<String, serde_json::Error> {
+        let items: Vec<&PacketEntry> = self.entries.iter().collect();
+        serde_json::to_string_pretty(&items)
     }
 
     pub fn clear(&mut self) {
@@ -121,6 +154,20 @@ pub fn clear_packets() {
     if let Ok(mut guard) = log_store().lock() {
         guard.clear();
     }
+}
+
+pub fn export_packets_json() -> Result<std::path::PathBuf, String> {
+    let json = {
+        let guard = log_store().lock().map_err(|e| e.to_string())?;
+        guard.export_json().map_err(|e| e.to_string())?
+    };
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sennheiser-control");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("gaia-packets.json");
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -162,5 +209,16 @@ mod tests {
         let only_blk = log.recent(10, Some(PacketDirection::Blocked));
         assert_eq!(only_blk.len(), 1);
         assert_eq!(only_blk[0].command, 0x0040);
+
+        let by_cmd = log.recent_matching(10, None, "0x1206");
+        assert_eq!(by_cmd.len(), 2);
+
+        let by_note = log.recent_matching(10, None, "factory reset");
+        assert_eq!(by_note.len(), 1);
+        assert_eq!(by_note[0].command, 0x0040);
+
+        let json = log.export_json().unwrap();
+        assert!(json.contains("\"BLOCKED\""));
+        assert!(json.contains("Factory reset blocked"));
     }
 }

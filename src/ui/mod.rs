@@ -29,7 +29,7 @@ use crate::protocol::models::DeviceModel;
 use crate::protocol::presets::{
     EqPreset, load_all_presets, match_preset, resample_gains, save_custom_presets,
 };
-use crate::scheduler::{ScheduleEvaluator, current_local_hm};
+use crate::scheduler::{ScheduleEvaluator, current_local_day_hm};
 use crate::settings::{
     AppSettings, is_autostart_enabled, load_settings, save_settings, set_autostart,
 };
@@ -234,6 +234,8 @@ fn apply_kopuz_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
 pub struct SennheiserApp {
     client: Arc<Mutex<Option<HeadsetClient>>>,
     state: HeadsetState,
+    last_confirmed_state: HeadsetState,
+    command_seq: u64,
     nav: NavSection,
     presets: Vec<EqPreset>,
     discovered: Vec<DiscoveredDevice>,
@@ -339,11 +341,18 @@ impl SennheiserApp {
 
         let mut app = Self {
             client,
+            last_confirmed_state: state.clone(),
+            command_seq: 0,
             state,
             nav: NavSection::from_env(),
             presets,
             discovered: Vec::new(),
-            status_message: "Scanning Bluetooth headsets...".into(),
+            status_message: t(
+                settings.language,
+                "Scanning Bluetooth headsets...",
+                "Bluetooth kulaklıklar taranıyor...",
+            )
+            .into(),
             is_error_status: false,
             is_busy: true,
             dark_mode: settings.dark_mode,
@@ -406,7 +415,7 @@ impl SennheiserApp {
             let (discovered, client_opt, state, status_message) = bg.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.discovered = discovered;
-                *this.client.lock().unwrap() = client_opt;
+                *this.client.lock().unwrap_or_else(|e| e.into_inner()) = client_opt;
                 this.apply_new_state(state, window, cx);
                 this.status_message = status_message;
                 this.is_error_status = false;
@@ -475,11 +484,14 @@ impl SennheiserApp {
                     let _ = this.update_in(cx, |this, window, cx| {
                         let name = state.model.display_name();
                         this.discovered = discovered;
-                        *this.client.lock().unwrap() = Some(client);
+                        *this.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
                         this.apply_new_state(state, window, cx);
                         this.settings.preferred_mac = Some(mac.clone());
                         let _ = save_settings(&this.settings);
-                        this.status_message = format!("Auto-reconnected to {name} ({mac})");
+                        this.status_message = match this.settings.language {
+                            Language::En => format!("Auto-reconnected to {name} ({mac})"),
+                            Language::Tr => format!("{name} ({mac}) cihazına otomatik yeniden bağlanıldı"),
+                        };
                         this.is_error_status = false;
                         cx.notify();
                     });
@@ -501,9 +513,11 @@ impl SennheiserApp {
                     .await;
 
                 let _ = this.update_in(cx, |this, window, cx| {
-                    let actions = this.pw_automator.evaluate(
+                    let current_eq = match_preset(&this.presets, &this.state.eq_gains);
+                    let actions = this.pw_automator.evaluate_with_eq(
                         &snap,
                         this.state.active_noise_mode(),
+                        current_eq,
                         this.settings.auto_mic_transparency,
                         this.settings.auto_app_profiles,
                         &this.settings.app_profiles,
@@ -543,19 +557,34 @@ impl SennheiserApp {
         // Periodically evaluate scheduled ANC rules (every 30s).
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let _ = this.update_in(cx, |this, _, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     if !this.state.connected {
                         return;
                     }
-                    let (hour, minute) = current_local_hm();
-                    if let Some((mode, name)) = this.schedule_eval.evaluate(
+                    let (weekday, hour, minute) = current_local_day_hm();
+                    if let Some(matched) = this.schedule_eval.evaluate_at(
                         this.settings.schedule_enabled,
                         &this.settings.schedule_rules,
+                        weekday,
                         hour,
                         minute,
                     ) {
-                        this.set_noise_mode(mode, cx);
-                        this.status_message = format!("Schedule '{name}' → {}", mode.label());
+                        this.set_noise_mode(matched.noise_mode, cx);
+                        if let Some(preset_name) = matched.eq_preset
+                            && let Some(preset) = this
+                                .presets
+                                .iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(&preset_name))
+                                .cloned()
+                        {
+                            this.apply_preset(preset, window, cx);
+                        }
+                        let name = matched.rule_name;
+                        let mode_label = matched.noise_mode.label();
+                        this.status_message = match this.settings.language {
+                            Language::En => format!("Schedule '{name}' → {mode_label}"),
+                            Language::Tr => format!("Zamanlayıcı '{name}' → {mode_label}"),
+                        };
                     }
                 });
                 cx.background_executor()
@@ -696,6 +725,7 @@ impl SennheiserApp {
         self.notifier.process(&state);
 
         let band_count_changed = self.eq_sliders.len() != state.eq_config.band_count;
+        self.last_confirmed_state = state.clone();
         self.state = state;
         if band_count_changed {
             self.eq_history.clear();
@@ -765,28 +795,51 @@ impl SennheiserApp {
 
     fn run_command<F>(&mut self, ok_msg: String, op: F, cx: &mut Context<Self>)
     where
-        F: FnOnce(&mut HeadsetClient) -> Result<(), crate::transport::TransportError>,
+        F: FnOnce(&mut HeadsetClient) -> Result<(), crate::transport::TransportError>
+            + Send
+            + 'static,
     {
-        let result = {
-            let mut guard = self.client.lock().unwrap();
-            match guard.as_mut() {
-                Some(client) => op(client),
-                None => Err(crate::transport::TransportError::Disconnected),
-            }
-        };
+        self.command_seq = self.command_seq.wrapping_add(1);
+        let seq = self.command_seq;
+        let client = Arc::clone(&self.client);
 
-        match result {
-            Ok(()) => {
-                self.status_message = ok_msg;
-                self.is_error_status = false;
-            }
-            Err(err) => {
-                self.status_message = format!("Command failed: {err}");
-                self.is_error_status = true;
-            }
-        }
-        self.sync_external_surfaces();
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.as_mut() {
+                        Some(client) => op(client),
+                        None => Err(crate::transport::TransportError::Disconnected),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if seq == this.command_seq {
+                            this.last_confirmed_state = this.state.clone();
+                        }
+                        this.status_message = ok_msg;
+                        this.is_error_status = false;
+                    }
+                    Err(err) => {
+                        if seq == this.command_seq {
+                            this.state = this.last_confirmed_state.clone();
+                        }
+                        this.status_message = match this.settings.language {
+                            Language::En => format!("Command failed: {err}"),
+                            Language::Tr => format!("Komut başarısız: {err}"),
+                        };
+                        this.is_error_status = true;
+                    }
+                }
+                this.sync_external_surfaces();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_noise_mode(&mut self, mode: NoiseMode, cx: &mut Context<Self>) {
@@ -823,7 +876,12 @@ impl SennheiserApp {
             return;
         }
         self.is_busy = true;
-        self.status_message = "Syncing headset state...".into();
+        self.status_message = t(
+            self.settings.language,
+            "Syncing headset state...",
+            "Kulaklık durumu eşitleniyor...",
+        )
+        .into();
         self.is_error_status = false;
         cx.notify();
 
@@ -832,7 +890,7 @@ impl SennheiserApp {
             let read_res = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut guard = client.lock().unwrap();
+                    let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
                     match guard.as_mut() {
                         Some(c) => c.read_full_state(),
                         None => Err(crate::transport::TransportError::Disconnected),
@@ -846,11 +904,17 @@ impl SennheiserApp {
                     Ok(new_state) => {
                         let name = new_state.model.display_name();
                         this.apply_new_state(new_state, window, cx);
-                        this.status_message = format!("Synced {name}");
+                        this.status_message = match this.settings.language {
+                            Language::En => format!("Synced {name}"),
+                            Language::Tr => format!("{name} eşitlendi"),
+                        };
                         this.is_error_status = false;
                     }
                     Err(err) => {
-                        this.status_message = format!("Refresh failed: {err}");
+                        this.status_message = match this.settings.language {
+                            Language::En => format!("Refresh failed: {err}"),
+                            Language::Tr => format!("Yenileme başarısız: {err}"),
+                        };
                         this.is_error_status = true;
                     }
                 }
@@ -869,17 +933,27 @@ impl SennheiserApp {
         let mut client = HeadsetClient::new(Box::new(SimulatedTransport::for_model(model)));
         match client.read_full_state() {
             Ok(state) => {
-                *self.client.lock().unwrap() = Some(client);
+                *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
                 self.apply_new_state(state, window, cx);
-                self.status_message = format!(
-                    "Simulator switched to {} ({})",
-                    model.display_name(),
-                    model.form_factor()
-                );
+                self.status_message = match self.settings.language {
+                    Language::En => format!(
+                        "Simulator switched to {} ({})",
+                        model.display_name(),
+                        model.form_factor()
+                    ),
+                    Language::Tr => format!(
+                        "Simülatör {} ({}) modeline geçirildi",
+                        model.display_name(),
+                        model.form_factor()
+                    ),
+                };
                 self.is_error_status = false;
             }
             Err(err) => {
-                self.status_message = format!("Simulator error: {err}");
+                self.status_message = match self.settings.language {
+                    Language::En => format!("Simulator error: {err}"),
+                    Language::Tr => format!("Simülatör hatası: {err}"),
+                };
                 self.is_error_status = true;
             }
         }
@@ -891,7 +965,10 @@ impl SennheiserApp {
             return;
         }
         self.is_busy = true;
-        self.status_message = format!("Connecting to {mac}...");
+        self.status_message = match self.settings.language {
+            Language::En => format!("Connecting to {mac}..."),
+            Language::Tr => format!("{mac} cihazına bağlanılıyor..."),
+        };
         self.is_error_status = false;
         cx.notify();
 
@@ -912,15 +989,21 @@ impl SennheiserApp {
                 match result {
                     Ok((client, state)) => {
                         let name = state.model.display_name();
-                        *this.client.lock().unwrap() = Some(client);
+                        *this.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
                         this.apply_new_state(state, window, cx);
                         this.settings.preferred_mac = Some(mac.clone());
                         let _ = save_settings(&this.settings);
-                        this.status_message = format!("Connected to {name} ({mac})");
+                        this.status_message = match this.settings.language {
+                            Language::En => format!("Connected to {name} ({mac})"),
+                            Language::Tr => format!("{name} ({mac}) cihazına bağlanıldı"),
+                        };
                         this.is_error_status = false;
                     }
                     Err(err) => {
-                        this.status_message = format!("Bluetooth connection failed: {err}");
+                        this.status_message = match this.settings.language {
+                            Language::En => format!("Bluetooth connection failed: {err}"),
+                            Language::Tr => format!("Bluetooth bağlantısı başarısız: {err}"),
+                        };
                         this.is_error_status = true;
                     }
                 }
@@ -931,7 +1014,12 @@ impl SennheiserApp {
     }
 
     fn scan_bluetooth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.status_message = "Scanning Bluetooth devices...".into();
+        self.status_message = t(
+            self.settings.language,
+            "Scanning Bluetooth devices...",
+            "Bluetooth cihazları taranıyor...",
+        )
+        .into();
         self.is_error_status = false;
         cx.notify();
 
@@ -943,7 +1031,10 @@ impl SennheiserApp {
             let _ = this.update(cx, |this, cx| {
                 let count = found.len();
                 this.discovered = found;
-                this.status_message = format!("Discovered {count} Bluetooth device(s)");
+                this.status_message = match this.settings.language {
+                    Language::En => format!("Discovered {count} Bluetooth device(s)"),
+                    Language::Tr => format!("{count} Bluetooth cihaz bulundu"),
+                };
                 this.is_error_status = false;
                 cx.notify();
             });

@@ -36,6 +36,29 @@ The app detects the connected headset via GAIA `0x1206` (Model ID) and `0x1201` 
 | **MOMENTUM 4** (`M4AEBT`) | Adaptive / Custom / Transparency / Off, unified ANC↔Transparency blend (`0x1A02`), Anti-Wind (Off/Auto/Max) | 5-band EQ, presets, Bass Boost (FW ≥ 3.x), Podcast mode | On-Head Detection, Smart Pause, Auto-Answer, Comfort Calls, Touch Controls, Multipoint (`0x060A`/`0x060B` strictly blocked on M4) |
 | **ACCENTUM / ACCENTUM Plus / ACCENTUM TW / Generic GAIA** | Live capability probing | Multi-band EQ, presets, Bass Boost | Sidetone, Auto Power Off, Audio Prompts |
 
+## Features Beyond the GUI
+
+- **Headless CLI & Waybar integration** — control ANC, EQ presets, bass boost, spatial audio, battery history (`--json` / `--csv`), AutoEq GraphicEQ import, backup/restore, and autostart from the terminal (`sennheiser-control help` for full usage).
+- **D-Bus service (`org.sennheiser.Control`)** — scriptable control and live status snapshots over session D-Bus at `/org/sennheiser/Control`.
+- **System tray icon** — quick noise-mode switching, presets, and refresh via StatusNotifierItem (`ksni`).
+- **PipeWire automation** — live BlueZ codec detection, automatic ANC switching during microphone use, and per-app ANC/EQ rules (via `pw-dump`).
+- **Time-based scheduler** — automatic noise mode switching by local time windows (including overnight windows).
+- **Desktop notifications** — connect/disconnect, low battery, battery protection, and codec change alerts via D-Bus (with `notify-send` fallback).
+- **GAIA packet inspector & read-only firmware status** — inspect recent `TX`/`RX`/`BLK` frames in-app and compare firmware versions without any OTA risk.
+- **Localization (EN / TR)** — switch between English and Turkish across the interface.
+
+### CLI Quick Examples
+
+```bash
+sennheiser-control status --json
+sennheiser-control status --waybar --watch 5
+sennheiser-control anc cycle
+sennheiser-control eq import-autoeq harman.txt "Harman"
+sennheiser-control battery-history --csv
+sennheiser-control backup export backup.json
+sennheiser-control --simulate m5 status
+```
+
 ## Hardware Safety
 
 Hazardous and destructive GAIA commands (factory reset `0x0040`, firmware upgrade `0x02xx`, M4 power/link-drop hazards `0x0605`/`0x0607`/`0x0613`/`0x0685`, unpairing `0x1403`/`0x1405`/`0x1406`, MMI reset `0x1604`) are **hard-blocked** in [`src/protocol/gaia.rs`](src/protocol/gaia.rs).

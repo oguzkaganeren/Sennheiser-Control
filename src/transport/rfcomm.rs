@@ -269,12 +269,11 @@ impl RfcommTransport {
     }
 
     #[cfg(target_os = "linux")]
-    fn set_socket_timeout(&self, timeout: Duration) {
+    fn set_fd_timeout(fd: libc::c_int, timeout: Duration) {
         let tv = libc::timeval {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,
         };
-        let fd = self.file.as_raw_fd();
         unsafe {
             libc::setsockopt(
                 fd,
@@ -291,6 +290,11 @@ impl RfcommTransport {
                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_socket_timeout(&self, timeout: Duration) {
+        Self::set_fd_timeout(self.file.as_raw_fd(), timeout);
     }
 
     #[cfg(target_os = "linux")]
@@ -314,26 +318,7 @@ impl RfcommTransport {
         // Wrap immediately so any early return closes the socket.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
-        let tv = libc::timeval {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
-        };
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                (&raw const tv).cast(),
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDTIMEO,
-                (&raw const tv).cast(),
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
+        Self::set_fd_timeout(fd, timeout);
 
         let addr = SockAddrRc {
             rc_family: AF_BLUETOOTH as libc::sa_family_t,

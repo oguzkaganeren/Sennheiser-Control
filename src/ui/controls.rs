@@ -650,7 +650,7 @@ impl SennheiserApp {
                 .when(schedule_on, |el| {
                     let mut list = v_flex().w_full().gap_1p5().pb_2();
                     for (idx, rule) in self.settings.schedule_rules.iter().enumerate() {
-                        let summary = format!(
+                        let mut summary = format!(
                             "{} · {:02}:{:02}–{:02}:{:02}",
                             rule.name,
                             rule.start_hour,
@@ -658,6 +658,25 @@ impl SennheiserApp {
                             rule.end_hour,
                             rule.end_minute
                         );
+                        if !rule.days.is_empty() {
+                            let names = match lang {
+                                Language::En => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+                                Language::Tr => ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"],
+                            };
+                            let day_labels: Vec<&str> = rule
+                                .days
+                                .iter()
+                                .filter_map(|&d| names.get(usize::from(d)).copied())
+                                .collect();
+                            if !day_labels.is_empty() {
+                                summary.push_str(&format!(" · {}", day_labels.join(",")));
+                            }
+                        }
+                        if let Some(eq) = rule.eq_preset.as_deref()
+                            && !eq.trim().is_empty()
+                        {
+                            summary.push_str(&format!(" · EQ: {}", eq.trim()));
+                        }
                         let mode_label = rule.noise_mode.clone();
                         list = list.child(
                             h_flex()
@@ -884,7 +903,7 @@ impl SennheiserApp {
                         div()
                             .font_medium()
                             .text_color(if fw_is_update { pal.amber } else { pal.good })
-                            .child(fw_status.label()),
+                            .child(fw_status.label_localized(lang)),
                     ),
             )
             .child(sparkline)
@@ -959,6 +978,44 @@ impl SennheiserApp {
                                 },
                                 cx,
                             ))
+                            .child(
+                                div()
+                                    .id("export-gaia-log")
+                                    .cursor_pointer()
+                                    .pl_1()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.text_color(pal.fg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match crate::inspector::export_packets_json() {
+                                            Ok(path) => {
+                                                let p = path.display();
+                                                this.status_message = match this.settings.language {
+                                                    Language::En => {
+                                                        format!("Exported GAIA log → {p}")
+                                                    }
+                                                    Language::Tr => {
+                                                        format!("GAIA günlüğü dışa aktarıldı → {p}")
+                                                    }
+                                                };
+                                                this.is_error_status = false;
+                                            }
+                                            Err(err) => {
+                                                this.status_message = match this.settings.language {
+                                                    Language::En => {
+                                                        format!("GAIA export failed: {err}")
+                                                    }
+                                                    Language::Tr => {
+                                                        format!("GAIA dışa aktarım hatası: {err}")
+                                                    }
+                                                };
+                                                this.is_error_status = true;
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(t(lang, "Export", "Dışa Aktar")),
+                            )
                             .child(
                                 div()
                                     .id("clear-gaia-log")

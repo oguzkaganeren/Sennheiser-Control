@@ -15,13 +15,19 @@ pub enum FirmwareStatus {
 }
 
 impl FirmwareStatus {
-    pub fn label(&self) -> String {
-        match self {
-            Self::UpToDate { current } => format!("v{current} (up to date)"),
-            Self::UpdateAvailable { current, latest } => {
+    pub fn label_localized(&self, lang: crate::i18n::Language) -> String {
+        use crate::i18n::Language;
+        match (self, lang) {
+            (Self::UpToDate { current }, Language::Tr) => format!("v{current} (güncel)"),
+            (Self::UpToDate { current }, Language::En) => format!("v{current} (up to date)"),
+            (Self::UpdateAvailable { current, latest }, Language::Tr) => {
+                format!("v{current} → v{latest} mevcut")
+            }
+            (Self::UpdateAvailable { current, latest }, Language::En) => {
                 format!("v{current} → v{latest} available")
             }
-            Self::Unknown => "Unknown".into(),
+            (Self::Unknown, Language::Tr) => "Bilinmiyor".into(),
+            (Self::Unknown, Language::En) => "Unknown".into(),
         }
     }
 }
