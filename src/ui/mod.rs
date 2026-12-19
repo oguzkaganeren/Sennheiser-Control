@@ -425,11 +425,13 @@ impl SennheiserApp {
         })
         .detach();
 
-        // Periodically check for newly connected Sennheiser headsets when Auto-Reconnect is enabled.
+        // Periodically check for newly connected Sennheiser headsets when Auto-Reconnect is enabled,
+        // backing off exponentially (10s -> 20s -> 40s -> 60s) when attempts do not find hardware.
         cx.spawn_in(window, async move |this, cx| {
+            let mut backoff_secs: u64 = 10;
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(10))
+                    .timer(std::time::Duration::from_secs(backoff_secs))
                     .await;
 
                 let should_check = this
@@ -447,6 +449,7 @@ impl SennheiserApp {
                     .flatten();
 
                 let Some(preferred_mac) = should_check else {
+                    backoff_secs = 10;
                     continue;
                 };
 
@@ -481,6 +484,7 @@ impl SennheiserApp {
                     .await;
 
                 if let Some((discovered, mac, client, state)) = found {
+                    backoff_secs = 10;
                     let _ = this.update_in(cx, |this, window, cx| {
                         let name = state.model.display_name();
                         this.discovered = discovered;
@@ -495,6 +499,8 @@ impl SennheiserApp {
                         this.is_error_status = false;
                         cx.notify();
                     });
+                } else {
+                    backoff_secs = (backoff_secs * 2).min(60);
                 }
             }
         })
