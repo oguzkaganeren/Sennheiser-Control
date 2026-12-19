@@ -7,6 +7,7 @@ impl SennheiserApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.settings.language;
         let caps = self.state.capabilities.clone();
         let active_mode = self.state.active_noise_mode();
         let is_earbuds = self.state.model.form_factor() == "True Wireless";
@@ -52,9 +53,9 @@ impl SennheiserApp {
                                             .font_medium()
                                             .text_color(pal.amber)
                                             .child(if self.state.simulated {
-                                                "Active Simulator"
+                                                t(lang, "Active Simulator", "Aktif Simülatör")
                                             } else {
-                                                "Connected Headset"
+                                                t(lang, "Connected Headset", "Bağlı Kulaklık")
                                             }),
                                     )
                                     .child(
@@ -89,7 +90,7 @@ impl SennheiserApp {
                             .flex_shrink_0()
                             .child(self.pill_button(
                                 "hero-tune-eq".into(),
-                                "Tune EQ",
+                                t(lang, "Tune EQ", "EQ Ayarla"),
                                 true,
                                 false,
                                 pal,
@@ -101,7 +102,7 @@ impl SennheiserApp {
                             ))
                             .child(self.pill_button(
                                 "hero-sync".into(),
-                                "Refresh",
+                                t(lang, "Refresh", "Yenile"),
                                 false,
                                 self.is_busy,
                                 pal,
@@ -124,12 +125,12 @@ impl SennheiserApp {
                 .w_full()
                 .gap_3()
                 .child(self.stat_card(
-                    "Battery",
+                    t(lang, "Battery", "Pil"),
                     battery_str,
                     if self.state.battery_protection {
-                        "80% cap active".into()
+                        t(lang, "80% cap active", "%80 sınırı aktif").into()
                     } else {
-                        "Standard charge".into()
+                        t(lang, "Standard charge", "Standart şarj").into()
                     },
                     if self.state.battery.unwrap_or(100) <= 20 {
                         pal.danger
@@ -139,21 +140,25 @@ impl SennheiserApp {
                     pal,
                 ))
                 .child(self.stat_card(
-                    "Noise Mode",
+                    t(lang, "Noise Mode", "Gürültü Modu"),
                     active_mode.label().into(),
-                    format!("Blend {}%", self.state.anc_level),
+                    format!("{} {}%", t(lang, "Blend", "Denge"), self.state.anc_level),
                     pal.amber,
                     pal,
                 ))
                 .child(self.stat_card(
-                    "EQ Profile",
+                    t(lang, "EQ Profile", "EQ Profili"),
                     matched.clone(),
-                    format!("{}-band DSP", self.state.eq_config.band_count),
+                    format!(
+                        "{}-{} DSP",
+                        self.state.eq_config.band_count,
+                        t(lang, "band", "bant")
+                    ),
                     pal.fg,
                     pal,
                 ))
                 .child(self.stat_card(
-                    "Audio Codec",
+                    t(lang, "Audio Codec", "Ses Kodeki"),
                     self.state.codec.label().into(),
                     fw_label,
                     pal.fg,
@@ -215,8 +220,12 @@ impl SennheiserApp {
                     .justify_between()
                     .items_center()
                     .child(self.section_heading(
-                        "Sound & Equalizer",
-                        "Live hardware frequency response",
+                        t(lang, "Sound & Equalizer", "Ses & Ekolayzer"),
+                        t(
+                            lang,
+                            "Live hardware frequency response",
+                            "Canlı donanım frekans eğrisi",
+                        ),
                         pal,
                     ))
                     .child(
@@ -231,7 +240,7 @@ impl SennheiserApp {
                                 this.nav = NavSection::Equalizer;
                                 cx.notify();
                             }))
-                            .child("Tune →"),
+                            .child(t(lang, "Tune →", "Ayarla →")),
                     ),
             )
             .child(
@@ -276,8 +285,12 @@ impl SennheiserApp {
             .glass_card(pal)
             .flex_1()
             .child(self.section_heading(
-                "Quick Controls",
-                "One-click hardware feature toggles",
+                t(lang, "Quick Controls", "Hızlı Kontroller"),
+                t(
+                    lang,
+                    "One-click hardware feature toggles",
+                    "Tek tıkla donanım özellik anahtarları",
+                ),
                 pal,
             ))
             .child(
@@ -289,8 +302,8 @@ impl SennheiserApp {
                             .gap_2()
                             .child(self.render_quick_toggle_tile(
                                 "qt-bass",
-                                "Bass Boost",
-                                "Low-end warmth",
+                                t(lang, "Bass Boost", "Bas Güçlendirme"),
+                                t(lang, "Low-end warmth", "Alt frekans sıcaklığı"),
                                 self.state.bass_boost,
                                 pal.amber,
                                 pal,
@@ -310,8 +323,8 @@ impl SennheiserApp {
                             ))
                             .child(self.render_quick_toggle_tile(
                                 "qt-touch",
-                                "Touch Surface",
-                                "Earcup gestures",
+                                t(lang, "Touch Surface", "Dokunmatik Yüzey"),
+                                t(lang, "Earcup gestures", "Kulaklık hareketleri"),
                                 self.state.touch_controls_enabled,
                                 pal.good,
                                 pal,
@@ -337,8 +350,8 @@ impl SennheiserApp {
                             .child(if caps.spatial_audio {
                                 self.render_quick_toggle_tile(
                                     "qt-spatial",
-                                    "Immersive Audio",
-                                    "3D soundstage",
+                                    t(lang, "Immersive Audio", "Sarmalayıcı Ses"),
+                                    t(lang, "3D soundstage", "3B ses sahnesi"),
                                     self.state.immersive_audio,
                                     pal.spatial,
                                     pal,
@@ -363,8 +376,8 @@ impl SennheiserApp {
                             } else {
                                 self.render_quick_toggle_tile(
                                     "qt-smartpause",
-                                    "Smart Pause",
-                                    "Pause on take-off",
+                                    t(lang, "Smart Pause", "Akıllı Duraklatma"),
+                                    t(lang, "Pause on take-off", "Çıkarınca duraklat"),
                                     self.state.smart_pause,
                                     pal.amber,
                                     pal,
@@ -387,8 +400,8 @@ impl SennheiserApp {
                             .child(if caps.battery_protection {
                                 self.render_quick_toggle_tile(
                                     "qt-batt-prot",
-                                    "80% Charge Cap",
-                                    "Battery protection",
+                                    t(lang, "80% Charge Cap", "%80 Şarj Sınırı"),
+                                    t(lang, "Battery protection", "Pil koruması"),
                                     self.state.battery_protection,
                                     pal.good,
                                     pal,
@@ -410,8 +423,8 @@ impl SennheiserApp {
                             } else {
                                 self.render_quick_toggle_tile(
                                     "qt-onhead",
-                                    "On-Head Sensor",
-                                    "Wear detection",
+                                    t(lang, "On-Head Sensor", "Takma Sensörü"),
+                                    t(lang, "Wear detection", "Takılı algılama"),
                                     self.state.on_head_detection,
                                     pal.good,
                                     pal,
@@ -464,8 +477,12 @@ impl SennheiserApp {
                             .items_center()
                             .gap_2()
                             .child(self.section_heading(
-                                "Noise Control",
-                                "Instant switching between isolation and ambient awareness",
+                                t(lang, "Noise Control", "Gürültü Kontrolü"),
+                                t(
+                                    lang,
+                                    "Instant switching between isolation and ambient awareness",
+                                    "Yalıtım ile ortam farkındalığı arasında anında geçiş",
+                                ),
                                 pal,
                             ))
                             .child(
@@ -487,10 +504,18 @@ impl SennheiserApp {
                         content_w,
                         caps.anc_adaptive,
                         [
-                            "Auto-adjusts to surroundings",
-                            "Manual ANC blend level",
-                            "Hear voices & environment",
-                            "Passive isolation only",
+                            t(
+                                lang,
+                                "Auto-adjusts to surroundings",
+                                "Ortama otomatik uyum sağlar",
+                            ),
+                            t(lang, "Manual ANC blend level", "Manuel ANC denge seviyesi"),
+                            t(
+                                lang,
+                                "Hear voices & environment",
+                                "Sesleri & ortamı duyun",
+                            ),
+                            t(lang, "Passive isolation only", "Yalnızca pasif yalıtım"),
                         ],
                         pal,
                         cx,
@@ -509,19 +534,26 @@ impl SennheiserApp {
                                             div()
                                                 .font_medium()
                                                 .text_color(pal.muted)
-                                                .child("Full ANC"),
+                                                .child(t(lang, "Full ANC", "Tam ANC")),
                                         )
                                         .child(
                                             div()
                                                 .font_semibold()
                                                 .text_color(pal.amber)
-                                                .child(format!("Balance {lvl}%")),
+                                                .child(format!(
+                                                    "{} {lvl}%",
+                                                    t(lang, "Balance", "Denge")
+                                                )),
                                         )
                                         .child(
                                             div()
                                                 .font_medium()
                                                 .text_color(pal.muted)
-                                                .child("Full Transparency"),
+                                                .child(t(
+                                                    lang,
+                                                    "Full Transparency",
+                                                    "Tam Şeffaflık",
+                                                )),
                                         ),
                                 )
                                 .child(

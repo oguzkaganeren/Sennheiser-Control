@@ -43,19 +43,28 @@ impl SennheiserApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.settings.language;
         let caps = self.state.capabilities.clone();
 
         let mut left_col = self.glass_card(pal).flex_1().child(self.section_heading(
-            "Sensors & Gestures",
-            "Touch surfaces, wear detection, and battery longevity",
+            t(lang, "Sensors & Gestures", "Sensörler & Hareketler"),
+            t(
+                lang,
+                "Touch surfaces, wear detection, and battery longevity",
+                "Dokunmatik yüzeyler, takma algılama ve pil ömrü",
+            ),
             pal,
         ));
 
         if caps.touch_controls {
             left_col = left_col.child(self.render_toggle_row(
                 "touch-controls-sw",
-                "Touch Controls",
-                "Enable earcup / earbud touch gestures",
+                t(lang, "Touch Controls", "Dokunmatik Kontroller"),
+                t(
+                    lang,
+                    "Enable earcup / earbud touch gestures",
+                    "Kulaklık dokunmatik hareketlerini etkinleştir",
+                ),
                 self.state.touch_controls_enabled,
                 pal,
                 |this, checked, _, cx| {
@@ -77,8 +86,12 @@ impl SennheiserApp {
         if caps.on_head_detection {
             left_col = left_col.child(self.render_toggle_row(
                 "on-head-sw",
-                "On-Head Detection",
-                "Detect when headset is worn or removed",
+                t(lang, "On-Head Detection", "Takma Algılama"),
+                t(
+                    lang,
+                    "Detect when headset is worn or removed",
+                    "Kulaklığın takıldığını veya çıkarıldığını algıla",
+                ),
                 self.state.on_head_detection,
                 pal,
                 |this, checked, _, cx| {
@@ -100,8 +113,12 @@ impl SennheiserApp {
         if caps.smart_pause {
             left_col = left_col.child(self.render_toggle_row(
                 "smart-pause-sw",
-                "Smart Pause",
-                "Pause media automatically when removed",
+                t(lang, "Smart Pause", "Akıllı Duraklatma"),
+                t(
+                    lang,
+                    "Pause media automatically when removed",
+                    "Çıkarıldığında medyayı otomatik duraklat",
+                ),
                 self.state.smart_pause,
                 pal,
                 |this, checked, _, cx| {
@@ -123,8 +140,12 @@ impl SennheiserApp {
         if caps.battery_protection {
             left_col = left_col.child(self.render_toggle_row(
                 "battery-prot-sw",
-                "Battery Protection (80%)",
-                "Limit max charge to preserve battery health",
+                t(lang, "Battery Protection (80%)", "Pil Koruması (%80)"),
+                t(
+                    lang,
+                    "Limit max charge to preserve battery health",
+                    "Pil sağlığını korumak için maksimum şarjı sınırla",
+                ),
                 self.state.battery_protection,
                 pal,
                 |this, checked, _, cx| {
@@ -144,16 +165,24 @@ impl SennheiserApp {
         }
 
         let mut right_col = self.glass_card(pal).flex_1().child(self.section_heading(
-            "Calls, Power & Prompts",
-            "Call comfort, sidetone, standby timer, and voice prompts",
+            t(lang, "Calls, Power & Prompts", "Çağrılar, Güç & Uyarılar"),
+            t(
+                lang,
+                "Call comfort, sidetone, standby timer, and voice prompts",
+                "Çağrı konforu, kendi sesini duyma, bekleme süresi ve sesli uyarılar",
+            ),
             pal,
         ));
 
         if caps.auto_answer {
             right_col = right_col.child(self.render_toggle_row(
                 "auto-answer-sw",
-                "Auto-Answer Calls",
-                "Answer incoming calls when putting on headset",
+                t(lang, "Auto-Answer Calls", "Çağrıları Otomatik Yanıtla"),
+                t(
+                    lang,
+                    "Answer incoming calls when putting on headset",
+                    "Kulaklığı takınca gelen çağrıları otomatik yanıtla",
+                ),
                 self.state.auto_answer,
                 pal,
                 |this, checked, _, cx| {
@@ -175,8 +204,12 @@ impl SennheiserApp {
         if caps.comfort_call {
             right_col = right_col.child(self.render_toggle_row(
                 "comfort-call-sw",
-                "Comfort Calls",
-                "Natural vocal soundstage during calls",
+                t(lang, "Comfort Calls", "Konforlu Çağrılar"),
+                t(
+                    lang,
+                    "Natural vocal soundstage during calls",
+                    "Çağrı sırasında doğal ses sahnesi",
+                ),
                 self.state.comfort_call,
                 pal,
                 |this, checked, _, cx| {
@@ -196,7 +229,7 @@ impl SennheiserApp {
         }
 
         let auto_off_options = [
-            (0u16, "Never"),
+            (0u16, t(lang, "Never", "Asla")),
             (900, "15m"),
             (1800, "30m"),
             (3600, "60m"),
@@ -210,7 +243,7 @@ impl SennheiserApp {
                         .text_xs()
                         .font_medium()
                         .text_color(pal.muted)
-                        .child("Auto Power Off"),
+                        .child(t(lang, "Auto Power Off", "Otomatik Kapanma")),
                 )
                 .child(h_flex().flex_wrap().gap_1p5().children(
                     auto_off_options.into_iter().map(|(sec, label)| {
@@ -244,7 +277,7 @@ impl SennheiserApp {
                         .text_xs()
                         .font_medium()
                         .text_color(pal.muted)
-                        .child("Tone & Voice Prompts"),
+                        .child(t(lang, "Tone & Voice Prompts", "Ton & Sesli Uyarılar")),
                 )
                 .child(h_flex().flex_wrap().gap_1p5().children(
                     [
@@ -276,7 +309,12 @@ impl SennheiserApp {
         );
 
         if caps.sidetone {
-            let sidetone_levels = [(0u8, "Off"), (1, "Low"), (2, "Mid"), (3, "High")];
+            let sidetone_levels = [
+                (0u8, t(lang, "Off", "Kapalı")),
+                (1, t(lang, "Low", "Düşük")),
+                (2, t(lang, "Mid", "Orta")),
+                (3, t(lang, "High", "Yüksek")),
+            ];
             right_col = right_col.child(
                 v_flex()
                     .gap_2()
@@ -286,7 +324,7 @@ impl SennheiserApp {
                             .text_xs()
                             .font_medium()
                             .text_color(pal.muted)
-                            .child("Call Sidetone"),
+                            .child(t(lang, "Call Sidetone", "Çağrı Yan Sesi (Sidetone)")),
                     )
                     .child(h_flex().flex_wrap().gap_1p5().children(
                         sidetone_levels.into_iter().map(|(lvl, label)| {
@@ -318,7 +356,6 @@ impl SennheiserApp {
         let auto_mic_on = self.settings.auto_mic_transparency;
         let auto_profiles_on = self.settings.auto_app_profiles;
         let schedule_on = self.settings.schedule_enabled;
-        let lang = self.settings.language;
         let pw_summary = if !self.pipewire.available {
             "PipeWire (pw-dump) not detected".to_string()
         } else {
@@ -343,8 +380,12 @@ impl SennheiserApp {
         // Standalone card (not nested in a column card), stacked under the shorter left column.
         let desktop_card = self.glass_card(pal)
                 .child(self.section_heading(
-                    "Desktop Integration",
-                    "Notifications, auto-reconnect, autostart, and PipeWire automation",
+                    t(lang, "Desktop Integration", "Masaüstü Entegrasyonu"),
+                    t(
+                        lang,
+                        "Notifications, auto-reconnect, autostart, and PipeWire automation",
+                        "Bildirimler, otomatik yeniden bağlanma, başlangıç ve PipeWire otomasyonu",
+                    ),
                     pal,
                 ))
                 .child(
@@ -363,8 +404,12 @@ impl SennheiserApp {
                 )
                 .child(self.render_toggle_row(
                     "desktop-notifications",
-                    "Desktop Notifications",
-                    "Send alerts via notify-send when hardware state changes",
+                    t(lang, "Desktop Notifications", "Masaüstü Bildirimleri"),
+                    t(
+                        lang,
+                        "Send alerts via D-Bus notifications when hardware state changes",
+                        "Donanım durumu değiştiğinde D-Bus üzerinden bildirim gönder",
+                    ),
                     notifications_on,
                     pal,
                     |this, &checked, _, cx| {
@@ -383,8 +428,12 @@ impl SennheiserApp {
                 ))
                 .child(self.render_toggle_row(
                     "auto-reconnect",
-                    "Auto-Reconnect",
-                    "Connect automatically when a paired headset appears on BlueZ",
+                    t(lang, "Auto-Reconnect", "Otomatik Yeniden Bağlan"),
+                    t(
+                        lang,
+                        "Connect automatically when a paired headset appears on BlueZ",
+                        "Eşleşmiş kulaklık BlueZ'da göründüğünde otomatik bağlan",
+                    ),
                     auto_reconnect_on,
                     pal,
                     |this, &checked, _, cx| {
@@ -402,8 +451,12 @@ impl SennheiserApp {
                 ))
                 .child(self.render_toggle_row(
                     "autostart-login",
-                    "Launch on Login",
-                    "Write XDG autostart desktop entry (~/.config/autostart/)",
+                    t(lang, "Launch on Login", "Girişte Başlat"),
+                    t(
+                        lang,
+                        "Write XDG autostart desktop entry (~/.config/autostart/)",
+                        "XDG başlangıç kaydı oluştur (~/.config/autostart/)",
+                    ),
                     autostart_on,
                     pal,
                     |this, &checked, _, cx| {
@@ -428,8 +481,12 @@ impl SennheiserApp {
                 ))
                 .child(self.render_toggle_row(
                     "auto-mic-transparency",
-                    "Auto Transparency on Mic",
-                    "Switch to Transparency during calls and restore afterward",
+                    t(lang, "Auto Transparency on Mic", "Mikrofonda Otomatik Şeffaflık"),
+                    t(
+                        lang,
+                        "Switch to Transparency during calls and restore afterward",
+                        "Çağrıda Şeffaflık moduna geç ve sonrasında eski moda dön",
+                    ),
                     auto_mic_on,
                     pal,
                     |this, &checked, _, cx| {

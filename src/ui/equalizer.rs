@@ -7,6 +7,7 @@ impl SennheiserApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.settings.language;
         let caps = self.state.capabilities.clone();
         let matched = match_preset(&self.presets, &self.state.eq_gains);
         let eq_disabled = self.state.sound_mode == SoundMode::Podcast;
@@ -22,8 +23,16 @@ impl SennheiserApp {
                         .items_center()
                         .gap_3()
                         .child(self.section_heading(
-                            "Parametric Equalizer Studio",
-                            "Drag faders to sculpt your frequency response (0.5 dB precision)",
+                            t(
+                                lang,
+                                "Parametric Equalizer Studio",
+                                "Parametrik Ekolayzer Stüdyosu",
+                            ),
+                            t(
+                                lang,
+                                "Drag faders to sculpt your frequency response (0.5 dB precision)",
+                                "Frekans eğrinizi şekillendirmek için sürgüleri kaydırın (0.5 dB hassasiyet)",
+                            ),
                             pal,
                         ))
                         .child(
@@ -47,7 +56,7 @@ impl SennheiserApp {
                                 ))
                                 .child(self.pill_button(
                                     "eq-undo-btn".into(),
-                                    "Undo",
+                                    t(lang, "Undo", "Geri Al"),
                                     false,
                                     eq_disabled || self.eq_history.is_empty(),
                                     pal,
@@ -58,7 +67,7 @@ impl SennheiserApp {
                                 ))
                                 .child(self.pill_button(
                                     "save-custom-preset".into(),
-                                    "+ Save Preset",
+                                    t(lang, "+ Save Preset", "+ Preset Kaydet"),
                                     false,
                                     eq_disabled,
                                     pal,
@@ -69,7 +78,7 @@ impl SennheiserApp {
                                 ))
                                 .child(self.pill_button(
                                     "reset-eq-btn".into(),
-                                    "Reset 0 dB",
+                                    t(lang, "Reset 0 dB", "Sıfırla 0 dB"),
                                     false,
                                     eq_disabled,
                                     pal,
@@ -180,10 +189,18 @@ impl SennheiserApp {
                                 .justify_between()
                                 .text_xs()
                                 .text_color(pal.muted)
-                                .child("Smart Control Presets")
+                                .child(t(lang, "Smart Control Presets", "Smart Control Presetleri"))
                                 .child(match matched {
-                                    Some(name) => format!("Active: {name}"),
-                                    None => "Active: Custom Curve".into(),
+                                    Some(name) => format!(
+                                        "{}: {name}",
+                                        t(lang, "Active", "Aktif")
+                                    ),
+                                    None => t(
+                                        lang,
+                                        "Active: Custom Curve",
+                                        "Aktif: Özel Eğri",
+                                    )
+                                    .into(),
                                 }),
                         )
                         .child(
@@ -218,8 +235,12 @@ impl SennheiserApp {
             self.glass_card(pal)
                 .flex_1()
                 .child(self.section_heading(
-                    "Sound Mode & Bass",
-                    "Hardware DSP profile and sub-bass enhancement",
+                    t(lang, "Sound Mode & Bass", "Ses Modu & Bas"),
+                    t(
+                        lang,
+                        "Hardware DSP profile and sub-bass enhancement",
+                        "Donanım DSP profili ve alt bas güçlendirme",
+                    ),
                     pal,
                 ))
                 .child(
@@ -263,13 +284,17 @@ impl SennheiserApp {
                                             .text_sm()
                                             .font_medium()
                                             .text_color(pal.fg)
-                                            .child("Bass Boost"),
+                                            .child(t(lang, "Bass Boost", "Bas Güçlendirme")),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(pal.muted)
-                                            .child("Hardware low-frequency shelf boost"),
+                                            .child(t(
+                                                lang,
+                                                "Hardware low-frequency shelf boost",
+                                                "Donanım düşük frekans güçlendirme",
+                                            )),
                                     ),
                             )
                             .child(
@@ -302,8 +327,12 @@ impl SennheiserApp {
                         pal.border
                     })
                     .child(self.section_heading(
-                        "Spatial Audio",
-                        "3D soundstage & head tracking (MOMENTUM 5 / MTW 5)",
+                        t(lang, "Spatial Audio", "Uzamsal Ses"),
+                        t(
+                            lang,
+                            "3D soundstage & head tracking (MOMENTUM 5 / MTW 5)",
+                            "3B ses sahnesi & kafa takibi (MOMENTUM 5 / MTW 5)",
+                        ),
                         pal,
                     ))
                     .child(
@@ -316,7 +345,7 @@ impl SennheiserApp {
                                     .text_sm()
                                     .font_medium()
                                     .text_color(pal.fg)
-                                    .child("Immersive Audio"),
+                                    .child(t(lang, "Immersive Audio", "Sarmalayıcı Ses")),
                             )
                             .child(
                                 Switch::new("immersive-audio-sw")
@@ -354,13 +383,17 @@ impl SennheiserApp {
                                                 .text_sm()
                                                 .font_medium()
                                                 .text_color(pal.fg)
-                                                .child("Head Tracking"),
+                                                .child(t(lang, "Head Tracking", "Kafa Takibi")),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(pal.muted)
-                                                .child("Requires Immersive Audio"),
+                                                .child(t(
+                                                    lang,
+                                                    "Requires Immersive Audio",
+                                                    "Sarmalayıcı Ses gerektirir",
+                                                )),
                                         ),
                                 )
                                 .child(
