@@ -76,6 +76,13 @@ impl SennheiserApp {
         } else {
             for dev in &self.discovered {
                 let mac = dev.mac.clone();
+                let is_active_session = self.state.connected
+                    && !self.state.simulated
+                    && self
+                        .state
+                        .transport_info
+                        .to_ascii_uppercase()
+                        .contains(&dev.mac.to_ascii_uppercase());
                 bt_card = bt_card.child(
                     h_flex()
                         .w_full()
@@ -113,15 +120,17 @@ impl SennheiserApp {
                                 )
                                 .child(div().text_xs().text_color(pal.dim).child(dev.mac.clone())),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("connect-{mac}")))
-                                .small()
-                                .primary()
-                                .label("Connect")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.connect_bluetooth(mac.clone(), window, cx);
-                                })),
-                        ),
+                        .when(!is_active_session, |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("connect-{mac}")))
+                                    .small()
+                                    .primary()
+                                    .label("Connect")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.connect_bluetooth(mac.clone(), window, cx);
+                                    })),
+                            )
+                        }),
                 );
             }
         }
