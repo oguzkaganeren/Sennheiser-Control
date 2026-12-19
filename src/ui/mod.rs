@@ -870,6 +870,12 @@ impl SennheiserApp {
                 self.state.anc_enabled = false;
             }
         }
+        if !self.state.simulated
+            && let Some(mac) = self.settings.preferred_mac.clone()
+        {
+            self.settings.record_device_noise_mode(&mac, mode);
+            let _ = save_settings(&self.settings);
+        }
         self.run_command(
             format!("Noise Control → {}", mode.label()),
             move |c| c.set_noise_mode(mode, &table),
@@ -1104,6 +1110,12 @@ impl SennheiserApp {
         self.push_eq_history(prev);
         self.sync_sliders_from_state(window, cx);
         let name = preset.name.clone();
+        if !self.state.simulated
+            && let Some(mac) = self.settings.preferred_mac.clone()
+        {
+            self.settings.record_device_eq_preset(&mac, &name);
+            let _ = save_settings(&self.settings);
+        }
         self.run_command(
             format!("EQ preset → {name}"),
             move |c| c.apply_eq_curve(&gains),

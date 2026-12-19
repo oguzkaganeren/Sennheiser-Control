@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,15 @@ const APP_DIR: &str = "sennheiser-control";
 const SETTINGS_FILE: &str = "settings.json";
 const AUTOSTART_FILE: &str = "sennheiser-control.desktop";
 
+/// Per-headset remembered preferences keyed by uppercase Bluetooth MAC address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_noise_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_eq_preset: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -27,6 +37,33 @@ pub struct AppSettings {
     pub app_profiles: Vec<AppProfileRule>,
     pub schedule_enabled: bool,
     pub schedule_rules: Vec<ScheduleRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_profiles: BTreeMap<String, DeviceProfile>,
+}
+
+impl AppSettings {
+    pub fn record_device_noise_mode(&mut self, mac: &str, mode: NoiseMode) {
+        let key = mac.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        let entry = self.device_profiles.entry(key).or_default();
+        entry.last_noise_mode = Some(mode.label().to_string());
+    }
+
+    pub fn record_device_eq_preset(&mut self, mac: &str, preset: &str) {
+        let key = mac.trim().to_ascii_uppercase();
+        if key.is_empty() || preset.trim().is_empty() {
+            return;
+        }
+        let entry = self.device_profiles.entry(key).or_default();
+        entry.last_eq_preset = Some(preset.trim().to_string());
+    }
+
+    #[cfg(test)]
+    pub fn device_profile(&self, mac: &str) -> Option<&DeviceProfile> {
+        self.device_profiles.get(&mac.trim().to_ascii_uppercase())
+    }
 }
 
 impl Default for AppSettings {
@@ -42,6 +79,7 @@ impl Default for AppSettings {
             app_profiles: default_app_profiles(),
             schedule_enabled: false,
             schedule_rules: default_schedule_rules(),
+            device_profiles: BTreeMap::new(),
         }
     }
 }
@@ -354,6 +392,7 @@ mod tests {
             app_profiles: default_app_profiles(),
             schedule_enabled: true,
             schedule_rules: default_schedule_rules(),
+            device_profiles: BTreeMap::new(),
         };
         let presets = vec![
             EqPreset {
@@ -382,5 +421,29 @@ mod tests {
     fn rejects_unsupported_backup_version() {
         let json = r#"{"version":99,"settings":{},"custom_presets":[]}"#;
         assert!(parse_backup_json(json).is_err());
+    }
+
+    #[test]
+    fn per_device_profile_memory_roundtrip() {
+        let mut settings = AppSettings::default();
+        settings.record_device_noise_mode("aa:bb:cc:dd:ee:ff", NoiseMode::Transparency);
+        settings.record_device_eq_preset("AA:BB:CC:DD:EE:FF", "Podcast");
+        settings.record_device_noise_mode("11:22:33:44:55:66", NoiseMode::AdaptiveAnc);
+
+        let profile = settings.device_profile("aa:bb:cc:dd:ee:ff").unwrap();
+        assert_eq!(profile.last_noise_mode.as_deref(), Some("Transparency"));
+        assert_eq!(profile.last_eq_preset.as_deref(), Some("Podcast"));
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.device_profiles.len(), 2);
+        assert_eq!(
+            parsed
+                .device_profile("11:22:33:44:55:66")
+                .unwrap()
+                .last_noise_mode
+                .as_deref(),
+            Some("Adaptive ANC")
+        );
     }
 }
