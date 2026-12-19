@@ -23,7 +23,7 @@ use crate::desktop::DesktopNotifier;
 use crate::device::{HeadsetClient, HeadsetState, NoiseMode};
 use crate::history::record_sample;
 use crate::i18n::{Language, nav_subtitle, nav_title, t};
-use crate::pipewire::{PipeWireAction, PipeWireAutomator, PipeWireSnapshot, query_pipewire};
+use crate::pipewire::{PipeWireAction, PipeWireAutomator, PipeWireSnapshot, query_pipewire_for_mac};
 use crate::protocol::commands::{AntiWindMode, AudioPromptMode, SoundMode};
 use crate::protocol::models::DeviceModel;
 use crate::protocol::presets::{
@@ -257,6 +257,8 @@ pub struct SennheiserApp {
     pipewire: PipeWireSnapshot,
     pw_automator: PipeWireAutomator,
     schedule_eval: ScheduleEvaluator,
+    cached_battery_history: Vec<crate::history::BatterySample>,
+    inspector_filter: Option<crate::inspector::PacketDirection>,
     focus_handle: FocusHandle,
     _base_subscriptions: Vec<Subscription>,
     eq_subscriptions: Vec<Subscription>,
@@ -360,6 +362,8 @@ impl SennheiserApp {
             pipewire: PipeWireSnapshot::default(),
             pw_automator: PipeWireAutomator::default(),
             schedule_eval: ScheduleEvaluator::default(),
+            cached_battery_history: crate::history::load_history(),
+            inspector_filter: None,
             focus_handle: cx.focus_handle(),
             _base_subscriptions: base_subscriptions,
             eq_subscriptions: Vec::new(),
@@ -487,9 +491,13 @@ impl SennheiserApp {
         // Periodically poll PipeWire for active playback apps, mic activity, and BlueZ codec.
         cx.spawn_in(window, async move |this, cx| {
             loop {
+                let target_mac = this
+                    .update(cx, |this, _| this.settings.preferred_mac.clone())
+                    .ok()
+                    .flatten();
                 let snap = cx
                     .background_executor()
-                    .spawn(async move { query_pipewire() })
+                    .spawn(async move { query_pipewire_for_mac(target_mac.as_deref()) })
                     .await;
 
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -683,6 +691,7 @@ impl SennheiserApp {
             && let Some(level) = state.battery
         {
             record_sample(state.model.display_name(), level, state.charging);
+            self.cached_battery_history = crate::history::load_history();
         }
         self.notifier.process(&state);
 
@@ -1089,6 +1098,7 @@ impl SennheiserApp {
             .child(div().text_xs().text_color(pal.muted).child(subtitle))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pill_button(
         &self,
         id: SharedString,
@@ -1850,6 +1860,7 @@ impl SennheiserApp {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_quick_toggle_tile(
         &self,
         id: &'static str,
@@ -2051,10 +2062,10 @@ impl Render for SennheiserApp {
                     "r" | "R" => {
                         this.refresh_state(window, cx);
                     }
-                    "z" | "Z" => {
-                        if this.nav == NavSection::Equalizer && !this.eq_history.is_empty() {
-                            this.undo_eq(window, cx);
-                        }
+                    "z" | "Z"
+                        if this.nav == NavSection::Equalizer && !this.eq_history.is_empty() =>
+                    {
+                        this.undo_eq(window, cx);
                     }
                     _ => {}
                 }

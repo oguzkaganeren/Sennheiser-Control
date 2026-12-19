@@ -72,8 +72,79 @@ pub fn parse_mac_le(mac: &str) -> Result<[u8; 6], TransportError> {
     Ok(out)
 }
 
-/// Discovers Bluetooth devices known to BlueZ via `bluetoothctl`.
+/// Discovers Bluetooth devices known to BlueZ via D-Bus (`org.bluez.ObjectManager`),
+/// falling back to `bluetoothctl` if the system bus is unavailable.
 pub fn discover_bluetooth_devices() -> Vec<DiscoveredDevice> {
+    let mut devices = discover_bluez_dbus().unwrap_or_else(discover_via_bluetoothctl);
+
+    // Sort: connected Sennheiser first, then connected other, then paired Sennheiser.
+    devices.sort_by_key(|d| (!d.connected, !d.is_likely_sennheiser, d.name.clone()));
+    devices
+}
+
+fn discover_bluez_dbus() -> Option<Vec<DiscoveredDevice>> {
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+
+    type InterfaceMap = HashMap<String, HashMap<String, OwnedValue>>;
+    type ManagedObjects = HashMap<OwnedObjectPath, InterfaceMap>;
+
+    let conn = Connection::system().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.bluez"),
+            "/",
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )
+        .ok()?;
+    let objects: ManagedObjects = reply.body().deserialize().ok()?;
+
+    let mut devices = Vec::new();
+    for ifaces in objects.into_values() {
+        let Some(props) = ifaces.get("org.bluez.Device1") else {
+            continue;
+        };
+        let connected = props
+            .get("Connected")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(false);
+        let paired = props
+            .get("Paired")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(false);
+        if !connected && !paired {
+            continue;
+        }
+        let Some(mac) = props
+            .get("Address")
+            .and_then(|v| String::try_from(v.clone()).ok())
+        else {
+            continue;
+        };
+        let name = props
+            .get("Alias")
+            .or_else(|| props.get("Name"))
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| mac.clone());
+        if !devices
+            .iter()
+            .any(|d: &DiscoveredDevice| d.mac.eq_ignore_ascii_case(&mac))
+        {
+            devices.push(DiscoveredDevice {
+                is_likely_sennheiser: is_sennheiser_name(&name),
+                mac,
+                name,
+                connected,
+            });
+        }
+    }
+    Some(devices)
+}
+
+fn discover_via_bluetoothctl() -> Vec<DiscoveredDevice> {
     let connected_macs = query_bluetoothctl_devices(&["devices", "Connected"]);
     let paired = query_bluetoothctl_devices(&["devices", "Paired"]);
 
@@ -99,8 +170,6 @@ pub fn discover_bluetooth_devices() -> Vec<DiscoveredDevice> {
         }
     }
 
-    // Sort: connected Sennheiser first, then connected other, then paired Sennheiser.
-    devices.sort_by_key(|d| (!d.connected, !d.is_likely_sennheiser, d.name.clone()));
     devices
 }
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::device::{HeadsetClient, HeadsetState, NoiseMode};
-use crate::history::{compute_stats, load_history};
+use crate::history::{compute_stats, export_csv, load_history};
 use crate::protocol::models::DeviceModel;
 use crate::protocol::presets::{
     export_presets_json, import_presets_json, load_all_presets, match_preset,
@@ -37,7 +37,7 @@ pub enum CliCommand {
     EqImportAutoEq { path: String, name: Option<String> },
     Bass { enabled: bool },
     Spatial { enabled: bool },
-    BatteryHistory { json: bool },
+    BatteryHistory { json: bool, csv: bool },
     BackupExport { path: Option<String> },
     BackupImport { path: String },
     Autostart { action: AutostartAction },
@@ -191,7 +191,7 @@ COMMANDS:
   eq import-autoeq <file> [name]          Import an AutoEq GraphicEQ text profile
   bass <on|off>                           Toggle Bass Boost
   spatial <on|off>                        Toggle Immersive / Spatial Audio
-  battery-history [--json]                Show recorded battery history & stats
+  battery-history [--json|--csv]          Show recorded battery history & stats
   backup export [file]                    Export settings, presets & device state
   backup import <file>                    Restore settings, presets & device state
   autostart <on|off|status>               Manage XDG desktop autostart entry
@@ -244,6 +244,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
     let mut simulate: Option<DeviceModel> = None;
     let mut positional: Vec<&str> = Vec::new();
     let mut json = false;
+    let mut csv = false;
     let mut waybar = false;
     let mut watch_secs: Option<u64> = None;
 
@@ -257,6 +258,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 }));
             }
             "--json" => json = true,
+            "--csv" => csv = true,
             "--waybar" => waybar = true,
             "--watch" => {
                 if let Some(next) = args.get(i + 1)
@@ -390,7 +392,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 enabled: parse_bool_toggle(val)?,
             }
         }
-        "battery-history" => CliCommand::BatteryHistory { json },
+        "battery-history" => CliCommand::BatteryHistory { json, csv },
         "backup" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
             Some("export") => CliCommand::BackupExport {
                 path: positional.get(2).map(|s| (*s).to_string()),
@@ -528,10 +530,12 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
             save_custom_presets(&presets).map_err(|e| format!("could not save presets: {e}"))?;
             return Ok(());
         }
-        CliCommand::BatteryHistory { json } => {
+        CliCommand::BatteryHistory { json, csv } => {
             let samples = load_history();
             let stats = compute_stats(&samples);
-            if *json {
+            if *csv {
+                print!("{}", export_csv(&samples));
+            } else if *json {
                 let payload = serde_json::json!({
                     "stats": stats,
                     "samples": samples,
@@ -784,14 +788,14 @@ Shortcut: Meta+Shift+N"
                     return Ok(());
                 }
             }
-            CliCommand::Spatial { enabled } => {
-                if crate::dbus::client_set_spatial_audio(*enabled) == Some(true) {
-                    println!(
-                        "Spatial Audio -> {} (via D-Bus)",
-                        if *enabled { "On" } else { "Off" }
-                    );
-                    return Ok(());
-                }
+            CliCommand::Spatial { enabled }
+                if crate::dbus::client_set_spatial_audio(*enabled) == Some(true) =>
+            {
+                println!(
+                    "Spatial Audio -> {} (via D-Bus)",
+                    if *enabled { "On" } else { "Off" }
+                );
+                return Ok(());
             }
             _ => {}
         }

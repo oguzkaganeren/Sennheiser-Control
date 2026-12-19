@@ -65,8 +65,8 @@ impl PipeWireSnapshot {
     }
 }
 
-/// Queries the running PipeWire graph via `pw-dump` (returns `available: false` if unavailable).
-pub fn query_pipewire() -> PipeWireSnapshot {
+/// Queries the running PipeWire graph and prefers the BlueZ sink matching `target_mac`.
+pub fn query_pipewire_for_mac(target_mac: Option<&str>) -> PipeWireSnapshot {
     let Ok(output) = Command::new("pw-dump").output() else {
         return PipeWireSnapshot::default();
     };
@@ -76,11 +76,17 @@ pub fn query_pipewire() -> PipeWireSnapshot {
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
         return PipeWireSnapshot::default();
     };
-    parse_pw_dump(text)
+    parse_pw_dump_for_mac(text, target_mac)
 }
 
 /// Parses `pw-dump` JSON output into active playback apps, mic activity, and BlueZ codec.
+#[cfg(test)]
 pub fn parse_pw_dump(json: &str) -> PipeWireSnapshot {
+    parse_pw_dump_for_mac(json, None)
+}
+
+/// Parses `pw-dump` JSON output, preferring the BlueZ sink matching `target_mac` when provided.
+pub fn parse_pw_dump_for_mac(json: &str, target_mac: Option<&str>) -> PipeWireSnapshot {
     let Ok(items) = serde_json::from_str::<Vec<Value>>(json) else {
         return PipeWireSnapshot::default();
     };
@@ -89,6 +95,8 @@ pub fn parse_pw_dump(json: &str) -> PipeWireSnapshot {
         available: true,
         ..Default::default()
     };
+    let mut matched_target_sink = false;
+    let target_mac_norm = target_mac.map(|m| m.trim().to_ascii_uppercase());
 
     for item in items {
         let obj_type = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -107,13 +115,22 @@ pub fn parse_pw_dump(json: &str) -> PipeWireSnapshot {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        // Capture active Bluetooth sink codec
+        // Capture active Bluetooth sink codec, preferring the connected headset MAC if known.
         if media_class == "Audio/Sink"
             && let Some(codec) = props.get("api.bluez5.codec").and_then(Value::as_str)
             && !codec.is_empty()
-            && (state == "running" || snap.bluez_codec.is_none())
         {
-            snap.bluez_codec = Some(codec.to_string());
+            let sink_mac = props
+                .get("api.bluez5.address")
+                .and_then(Value::as_str)
+                .map(|m| m.trim().to_ascii_uppercase());
+            let is_target = target_mac_norm.is_some() && sink_mac == target_mac_norm;
+            if is_target {
+                snap.bluez_codec = Some(codec.to_string());
+                matched_target_sink = true;
+            } else if !matched_target_sink && (state == "running" || snap.bluez_codec.is_none()) {
+                snap.bluez_codec = Some(codec.to_string());
+            }
         }
 
         // Only consider actively running streams for automation
@@ -360,5 +377,39 @@ mod tests {
         );
         let second = auto.evaluate(&snap, NoiseMode::AdaptiveAnc, false, true, &rules);
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn prefers_target_mac_bluez_sink_codec() {
+        let json = r#"[
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Audio/Sink",
+                "api.bluez5.address": "11:22:33:44:55:66",
+                "api.bluez5.codec": "sbc"
+              }
+            }
+          },
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "suspended",
+              "props": {
+                "media.class": "Audio/Sink",
+                "api.bluez5.address": "AA:BB:CC:DD:EE:FF",
+                "api.bluez5.codec": "aptx_adaptive"
+              }
+            }
+          }
+        ]"#;
+        let fallback = parse_pw_dump(json);
+        assert_eq!(fallback.bluez_codec.as_deref(), Some("sbc"));
+
+        let targeted = parse_pw_dump_for_mac(json, Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(targeted.bluez_codec.as_deref(), Some("aptx_adaptive"));
+        assert_eq!(targeted.formatted_codec().as_deref(), Some("aptX Adaptive"));
     }
 }

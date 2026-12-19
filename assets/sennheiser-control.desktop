@@ -8,3 +8,16 @@ Terminal=false
 Categories=AudioVideo;Audio;Settings;HardwareSettings;
 Keywords=sennheiser;momentum;mtw;accentum;bluetooth;anc;equalizer;headphones;
 StartupWMClass=sennheiser-control
+Actions=AdaptiveAnc;Transparency;AncOff;
+
+[Desktop Action AdaptiveAnc]
+Name=Adaptive ANC
+Exec=sennheiser-control anc adaptive
+
+[Desktop Action Transparency]
+Name=Transparency Mode
+Exec=sennheiser-control anc transparency
+
+[Desktop Action AncOff]
+Name=Noise Control Off
+Exec=sennheiser-control anc off

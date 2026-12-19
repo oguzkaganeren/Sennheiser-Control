@@ -44,9 +44,58 @@ fn format_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn log_store() -> &'static Mutex<VecDeque<PacketEntry>> {
-    static STORE: OnceLock<Mutex<VecDeque<PacketEntry>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_PACKETS)))
+#[derive(Debug)]
+pub struct PacketLog {
+    entries: VecDeque<PacketEntry>,
+    max_entries: usize,
+}
+
+impl PacketLog {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(max_entries),
+            max_entries,
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        direction: PacketDirection,
+        vendor: u16,
+        command: u16,
+        payload: &[u8],
+        note: Option<String>,
+    ) {
+        if self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(PacketEntry {
+            direction,
+            vendor,
+            command,
+            payload_hex: format_hex(payload),
+            note,
+        });
+    }
+
+    pub fn recent(&self, limit: usize, filter: Option<PacketDirection>) -> Vec<PacketEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| filter.is_none_or(|dir| e.direction == dir))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn log_store() -> &'static Mutex<PacketLog> {
+    static STORE: OnceLock<Mutex<PacketLog>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(PacketLog::new(MAX_PACKETS)))
 }
 
 pub fn record(
@@ -57,24 +106,15 @@ pub fn record(
     note: Option<String>,
 ) {
     if let Ok(mut guard) = log_store().lock() {
-        if guard.len() >= MAX_PACKETS {
-            guard.pop_front();
-        }
-        guard.push_back(PacketEntry {
-            direction,
-            vendor,
-            command,
-            payload_hex: format_hex(payload),
-            note,
-        });
+        guard.record(direction, vendor, command, payload, note);
     }
 }
 
-pub fn recent_packets(limit: usize) -> Vec<PacketEntry> {
+pub fn recent_packets_filtered(limit: usize, filter: Option<PacketDirection>) -> Vec<PacketEntry> {
     let Ok(guard) = log_store().lock() else {
         return Vec::new();
     };
-    guard.iter().rev().take(limit).cloned().collect()
+    guard.recent(limit, filter)
 }
 
 pub fn clear_packets() {
@@ -89,20 +129,38 @@ mod tests {
 
     #[test]
     fn formats_hex_and_tracks_recent_packets() {
-        clear_packets();
-        record(PacketDirection::Tx, 0x0495, 0x1206, &[0x01, 0x0A, 0xFF], None);
-        record(
+        let mut log = PacketLog::new(10);
+        log.record(PacketDirection::Tx, 0x0495, 0x1206, &[0x01, 0x0A, 0xFF], None);
+        log.record(
             PacketDirection::Rx,
             0x0495,
             0x1206,
             b"M5",
             Some("Model ID".into()),
         );
-        let items = recent_packets(10);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].direction, PacketDirection::Rx);
-        assert_eq!(items[0].payload_hex, "4D 35");
-        assert_eq!(items[1].direction, PacketDirection::Tx);
-        assert_eq!(items[1].payload_hex, "01 0A FF");
+        log.record(
+            PacketDirection::Blocked,
+            0x0495,
+            0x0040,
+            &[],
+            Some("Factory reset blocked".into()),
+        );
+
+        let items = log.recent(10, None);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].direction, PacketDirection::Blocked);
+        assert_eq!(items[0].payload_hex, "—");
+        assert_eq!(items[1].direction, PacketDirection::Rx);
+        assert_eq!(items[1].payload_hex, "4D 35");
+        assert_eq!(items[2].direction, PacketDirection::Tx);
+        assert_eq!(items[2].payload_hex, "01 0A FF");
+
+        let only_rx = log.recent(10, Some(PacketDirection::Rx));
+        assert_eq!(only_rx.len(), 1);
+        assert_eq!(only_rx[0].command, 0x1206);
+
+        let only_blk = log.recent(10, Some(PacketDirection::Blocked));
+        assert_eq!(only_blk.len(), 1);
+        assert_eq!(only_blk[0].command, 0x0040);
     }
 }

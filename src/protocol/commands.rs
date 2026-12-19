@@ -159,8 +159,7 @@ impl AncModeTable {
         let mut comfort = None;
         let mut adaptive = None;
 
-        for chunk in payload.chunks_exact(2) {
-            let (id, val) = (chunk[0], chunk[1]);
+        for &[id, val] in payload.as_chunks::<2>().0 {
             pairs.push((id, val));
             match id {
                 ANC_MODE_ID_ANTI_WIND => anti_wind = AntiWindMode::from_byte(val),

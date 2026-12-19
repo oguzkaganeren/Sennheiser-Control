@@ -60,17 +60,32 @@ struct ControlService {
 #[interface(name = "org.sennheiser.Control")]
 impl ControlService {
     fn get_status(&self) -> String {
-        self.snapshot.lock().unwrap().status_json.clone()
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status_json
+            .clone()
     }
 
     fn list_presets(&self) -> Vec<String> {
-        let stored = self.snapshot.lock().unwrap().presets.clone();
+        let stored = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .presets
+            .clone();
         if stored.is_empty() {
             load_all_presets().into_iter().map(|p| p.name).collect()
         } else {
             stored
         }
     }
+
+    #[zbus(signal)]
+    async fn status_changed(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+        status_json: &str,
+    ) -> zbus::Result<()>;
 
     fn set_noise_mode(&self, mode: &str) -> bool {
         let Some(parsed) = parse_noise_mode_str(mode) else {
@@ -111,12 +126,22 @@ impl ControlService {
 #[derive(Clone)]
 pub struct DbusHandle {
     snapshot: Arc<Mutex<SharedSnapshot>>,
+    notify_tx: mpsc::Sender<String>,
 }
 
 impl DbusHandle {
     pub fn update(&self, state: &HeadsetState, matched_preset: Option<&str>, presets: Vec<String>) {
         let next = SharedSnapshot::from_state(state, matched_preset, presets);
-        *self.snapshot.lock().unwrap() = next;
+        let payload = next.status_json.clone();
+        let changed = {
+            let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = guard.status_json != payload;
+            *guard = next;
+            changed
+        };
+        if changed {
+            let _ = self.notify_tx.send(payload);
+        }
     }
 }
 
@@ -128,6 +153,7 @@ pub fn spawn_service(
 ) -> Option<DbusHandle> {
     let snapshot = Arc::new(Mutex::new(initial));
     let service_snapshot = Arc::clone(&snapshot);
+    let (notify_tx, notify_rx) = mpsc::channel::<String>();
 
     let (ready_tx, ready_rx) = mpsc::channel::<bool>();
 
@@ -151,16 +177,24 @@ pub fn spawn_service(
                 }
             };
             let _ = ready_tx.send(true);
-            // Keep the D-Bus connection alive for the lifetime of the process.
-            let _conn = conn;
-            loop {
-                thread::park();
+            // Emit StatusChanged signals whenever the GUI pushes a new snapshot.
+            while let Ok(status_json) = notify_rx.recv() {
+                let _ = conn.emit_signal(
+                    None::<&str>,
+                    DBUS_OBJECT_PATH,
+                    DBUS_INTERFACE,
+                    "StatusChanged",
+                    &(status_json,),
+                );
             }
         })
         .ok()?;
 
     match ready_rx.recv() {
-        Ok(true) => Some(DbusHandle { snapshot }),
+        Ok(true) => Some(DbusHandle {
+            snapshot,
+            notify_tx,
+        }),
         _ => None,
     }
 }

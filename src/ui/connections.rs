@@ -7,6 +7,7 @@ impl SennheiserApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.settings.language;
         let sim_models = [
             (DeviceModel::Momentum5, "Over-Ear · Spatial + FW 6.21"),
             (DeviceModel::MomentumTrueWireless5, "Earbuds · aptX Lossless"),
@@ -22,8 +23,12 @@ impl SennheiserApp {
                     .items_center()
                     .gap_3()
                     .child(self.section_heading(
-                        "Bluetooth RFCOMM Devices",
-                        "Local BlueZ discovery — connects directly over GAIA v3",
+                        t(lang, "Bluetooth RFCOMM Devices", "Bluetooth RFCOMM Cihazları"),
+                        t(
+                            lang,
+                            "Local BlueZ discovery — connects directly over GAIA v3",
+                            "Yerel BlueZ keşfi — doğrudan GAIA v3 üzerinden bağlanır",
+                        ),
                         pal,
                     ))
                     .child(
@@ -49,7 +54,7 @@ impl SennheiserApp {
                             )
                             .child(self.pill_button(
                                 "scan-bt-btn".into(),
-                                "Scan Devices",
+                                t(lang, "Scan Devices", "Cihazları Tara"),
                                 true,
                                 false,
                                 pal,
@@ -71,7 +76,11 @@ impl SennheiserApp {
                     .border_color(pal.border)
                     .text_xs()
                     .text_color(pal.muted)
-                    .child("No paired or connected Bluetooth devices found via bluetoothctl. Pair your Sennheiser headset in system Bluetooth settings, then click Scan Devices."),
+                    .child(t(
+                        lang,
+                        "No paired or connected Bluetooth devices found via BlueZ. Pair your Sennheiser headset in system Bluetooth settings, then click Scan Devices.",
+                        "BlueZ üzerinden eşleşmiş veya bağlı Bluetooth cihazı bulunamadı. Sennheiser kulaklığınızı sistem ayarlarından eşleştirip Cihazları Tara'ya tıklayın.",
+                    )),
             );
         } else {
             for dev in &self.discovered {
@@ -115,7 +124,11 @@ impl SennheiserApp {
                                             el.child(Tag::warning().small().child("Sennheiser"))
                                         })
                                         .when(dev.connected, |el| {
-                                            el.child(Tag::success().small().child("Connected"))
+                                            el.child(Tag::success().small().child(t(
+                                                lang,
+                                                "Connected",
+                                                "Bağlı",
+                                            )))
                                         }),
                                 )
                                 .child(div().text_xs().text_color(pal.dim).child(dev.mac.clone())),
@@ -125,7 +138,7 @@ impl SennheiserApp {
                                 Button::new(SharedString::from(format!("connect-{mac}")))
                                     .small()
                                     .primary()
-                                    .label("Connect")
+                                    .label(t(lang, "Connect", "Bağlan"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.connect_bluetooth(mac.clone(), window, cx);
                                     })),
@@ -203,15 +216,23 @@ impl SennheiserApp {
         let sim_card = self
             .glass_card(pal)
             .child(self.section_heading(
-                "Virtual Headset Simulator",
-                "Preview model-specific capabilities without physical hardware",
+                t(lang, "Virtual Headset Simulator", "Sanal Kulaklık Simülatörü"),
+                t(
+                    lang,
+                    "Preview model-specific capabilities without physical hardware",
+                    "Fiziksel donanım olmadan modele özel özellikleri önizleyin",
+                ),
                 pal,
             ))
             .child(sim_grid);
 
         let mut mp_card = self.glass_card(pal).child(self.section_heading(
-            "Headset Multipoint List",
-            "Paired hosts reported by the headset (read-only)",
+            t(lang, "Headset Multipoint List", "Kulaklık Multipoint Listesi"),
+            t(
+                lang,
+                "Paired hosts reported by the headset (read-only)",
+                "Kulaklık tarafından bildirilen eşleşmiş cihazlar (salt okunur)",
+            ),
             pal,
         ));
 
@@ -220,7 +241,11 @@ impl SennheiserApp {
                 div()
                     .text_xs()
                     .text_color(pal.muted)
-                    .child("No paired devices reported."),
+                    .child(t(
+                        lang,
+                        "No paired devices reported.",
+                        "Bildirilen eşleşmiş cihaz yok.",
+                    )),
             );
         } else {
             for peer in &self.state.paired_peers {
@@ -240,9 +265,11 @@ impl SennheiserApp {
                                 .child(peer.name.clone()),
                         )
                         .child(if peer.connected {
-                            Tag::success().small().child("Active")
+                            Tag::success().small().child(t(lang, "Active", "Aktif"))
                         } else {
-                            Tag::secondary().small().child("Paired")
+                            Tag::secondary()
+                                .small()
+                                .child(t(lang, "Paired", "Eşleşmiş"))
                         }),
                 );
             }

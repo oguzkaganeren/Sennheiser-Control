@@ -1,4 +1,8 @@
+use std::collections::HashMap;
 use std::process::Command;
+
+use zbus::blocking::Connection;
+use zbus::zvariant::Value;
 
 use crate::device::HeadsetState;
 use crate::protocol::commands::BluetoothCodec;
@@ -18,11 +22,48 @@ impl NotifyUrgency {
             Self::Critical => "critical",
         }
     }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Low => 0,
+            Self::Normal => 1,
+            Self::Critical => 2,
+        }
+    }
 }
 
-/// Sends a best-effort Linux desktop notification via `notify-send`.
-/// Fails silently if `notify-send` is unavailable.
+fn send_notification_dbus(title: &str, body: &str, urgency: NotifyUrgency) -> bool {
+    let Ok(conn) = Connection::session() else {
+        return false;
+    };
+    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+    hints.insert("urgency", Value::U8(urgency.as_u8()));
+    let actions: Vec<&str> = Vec::new();
+    conn.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &(
+            "Sennheiser Control",
+            0u32,
+            "sennheiser-control",
+            title,
+            body,
+            actions,
+            hints,
+            -1i32,
+        ),
+    )
+    .is_ok()
+}
+
+/// Sends a best-effort Linux desktop notification via `org.freedesktop.Notifications` (D-Bus),
+/// falling back to `notify-send` if the session notification service is unavailable.
 pub fn send_notification(title: &str, body: &str, urgency: NotifyUrgency) {
+    if send_notification_dbus(title, body, urgency) {
+        return;
+    }
     let _ = Command::new("notify-send")
         .arg("--app-name=Sennheiser Control")
         .arg("--urgency")
@@ -36,9 +77,11 @@ pub fn send_notification(title: &str, body: &str, urgency: NotifyUrgency) {
 #[derive(Debug, Default)]
 pub struct DesktopNotifier {
     enabled: bool,
+    was_connected: Option<bool>,
     last_codec: Option<BluetoothCodec>,
     notified_low_20: bool,
     notified_low_10: bool,
+    notified_protect_80: bool,
     notified_full: bool,
 }
 
@@ -61,16 +104,46 @@ impl DesktopNotifier {
     /// Evaluates a new state snapshot and returns any notification events to emit.
     pub fn evaluate(&mut self, state: &HeadsetState) -> Vec<(String, String, NotifyUrgency)> {
         let mut events = Vec::new();
-        if !state.connected || state.simulated {
+        if state.simulated {
             return events;
         }
 
         let name = state.model.display_name();
 
+        if let Some(prev_connected) = self.was_connected
+            && prev_connected != state.connected
+        {
+            if state.connected {
+                let body = match state.battery {
+                    Some(level) => format!("Connected ({level}% battery)."),
+                    None => "Connected.".to_string(),
+                };
+                events.push((
+                    format!("{name} — Connected"),
+                    body,
+                    NotifyUrgency::Low,
+                ));
+            } else {
+                events.push((
+                    format!("{name} — Disconnected"),
+                    "Headset disconnected.".to_string(),
+                    NotifyUrgency::Low,
+                ));
+            }
+        }
+        self.was_connected = Some(state.connected);
+
+        if !state.connected {
+            return events;
+        }
+
         if let Some(level) = state.battery {
             if level > 25 {
                 self.notified_low_20 = false;
                 self.notified_low_10 = false;
+            }
+            if level < 78 {
+                self.notified_protect_80 = false;
             }
             if level < 98 {
                 self.notified_full = false;
@@ -96,6 +169,17 @@ impl DesktopNotifier {
                 events.push((
                     format!("{name} — Fully Charged"),
                     "Battery reached 100%.".to_string(),
+                    NotifyUrgency::Low,
+                ));
+            } else if state.battery_protection
+                && state.charging
+                && level >= 80
+                && !self.notified_protect_80
+            {
+                self.notified_protect_80 = true;
+                events.push((
+                    format!("{name} — Battery Protection"),
+                    format!("Battery reached {level}% (protection limit)."),
                     NotifyUrgency::Low,
                 ));
             }
@@ -174,5 +258,27 @@ mod tests {
         let mut s = sample_state(5, false, BluetoothCodec::Sbc);
         s.simulated = true;
         assert!(notifier.evaluate(&s).is_empty());
+    }
+
+    #[test]
+    fn emits_connect_disconnect_and_battery_protection() {
+        let mut notifier = DesktopNotifier::new(false);
+        let mut disc = sample_state(80, false, BluetoothCodec::None);
+        disc.connected = false;
+        assert!(notifier.evaluate(&disc).is_empty());
+
+        let mut conn = sample_state(80, true, BluetoothCodec::AptXAdaptive);
+        conn.battery_protection = true;
+        let events = notifier.evaluate(&conn);
+        assert!(events.iter().any(|(t, _, _)| t.contains("Connected")));
+        assert!(
+            events
+                .iter()
+                .any(|(t, _, _)| t.contains("Battery Protection"))
+        );
+
+        let disc_events = notifier.evaluate(&disc);
+        assert_eq!(disc_events.len(), 1);
+        assert!(disc_events[0].0.contains("Disconnected"));
     }
 }

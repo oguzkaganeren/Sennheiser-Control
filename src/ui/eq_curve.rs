@@ -60,6 +60,7 @@ pub fn ambient_backdrop(glow: Hsla, mid_glow: Hsla, base: Hsla) -> impl IntoElem
 }
 
 /// Renders a smooth cubic-Bezier frequency response curve for the multi-band EQ.
+#[allow(clippy::too_many_arguments)]
 pub fn eq_curve_canvas(
     gains: Vec<f32>,
     min_db: f32,

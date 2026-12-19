@@ -38,21 +38,44 @@ pub fn load_history() -> Vec<BatterySample> {
     let Some(path) = history_path() else {
         return Vec::new();
     };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<BatterySample>>(&s).ok())
-        .unwrap_or_default()
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<BatterySample>>(&text) {
+        Ok(samples) => samples,
+        Err(err) => {
+            tracing::warn!("Failed to parse battery history at {}: {err}", path.display());
+            Vec::new()
+        }
+    }
 }
 
 pub fn save_history(samples: &[BatterySample]) -> std::io::Result<()> {
     let Some(path) = history_path() else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(samples)?;
-    std::fs::write(path, json)
+    crate::settings::write_file_atomic(&path, &json)
+}
+
+/// Formats battery history samples as CSV (`timestamp_secs,model,battery,charging`).
+pub fn export_csv(samples: &[BatterySample]) -> String {
+    let mut out = String::from("timestamp_secs,model,battery,charging\n");
+    for s in samples {
+        let model = s.model.replace('"', "\"\"");
+        if model.contains(',') || model.contains('"') || model.contains('\n') {
+            out.push_str(&format!(
+                "{},\"{}\",{},{}\n",
+                s.timestamp_secs, model, s.battery, s.charging
+            ));
+        } else {
+            out.push_str(&format!(
+                "{},{},{},{}\n",
+                s.timestamp_secs, model, s.battery, s.charging
+            ));
+        }
+    }
+    out
 }
 
 /// Records a battery sample only when battery or charging state changed compared to the last entry.
@@ -161,5 +184,28 @@ mod tests {
         assert_eq!(stats.max_battery, Some(90));
         assert_eq!(stats.drain_pct_per_hour, Some(5.0));
         assert_eq!(stats.estimated_hours_left, Some(16.0));
+    }
+
+    #[test]
+    fn exports_csv_with_escaping() {
+        let samples = vec![
+            BatterySample {
+                timestamp_secs: 100,
+                model: "MOMENTUM 5".into(),
+                battery: 90,
+                charging: false,
+            },
+            BatterySample {
+                timestamp_secs: 200,
+                model: "Sennheiser, \"Pro\"".into(),
+                battery: 85,
+                charging: true,
+            },
+        ];
+        let csv = export_csv(&samples);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "timestamp_secs,model,battery,charging");
+        assert_eq!(lines[1], "100,MOMENTUM 5,90,false");
+        assert_eq!(lines[2], "200,\"Sennheiser, \"\"Pro\"\"\",85,true");
     }
 }

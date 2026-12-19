@@ -211,7 +211,6 @@ impl ksni::Tray for SennheiserTray {
                             ..Default::default()
                         },
                     ],
-                    ..Default::default()
                 }
                 .into()],
                 ..Default::default()

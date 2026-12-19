@@ -62,7 +62,7 @@ pub fn check_firmware(model: DeviceModel, current: Option<FirmwareVersion>) -> F
         return FirmwareStatus::Unknown;
     };
     let Some(latest) = known_latest_firmware(model) else {
-        return FirmwareStatus::UpToDate { current: cur };
+        return FirmwareStatus::Unknown;
     };
     if version_tuple(cur) < version_tuple(latest) {
         FirmwareStatus::UpdateAvailable {
@@ -105,6 +105,11 @@ mod tests {
         assert_eq!(
             check_firmware(DeviceModel::Momentum5, Some(cur)),
             FirmwareStatus::UpToDate { current: cur }
+        );
+
+        assert_eq!(
+            check_firmware(DeviceModel::GenericSennheiser, Some(cur)),
+            FirmwareStatus::Unknown
         );
     }
 }

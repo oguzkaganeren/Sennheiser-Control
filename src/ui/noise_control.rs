@@ -7,6 +7,7 @@ impl SennheiserApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.settings.language;
         let caps = self.state.capabilities.clone();
         let current_wind = self.state.anc_modes.anti_wind.unwrap_or(AntiWindMode::Off);
 
@@ -15,18 +16,38 @@ impl SennheiserApp {
         page = page.child(
             self.glass_card(pal)
                 .child(self.section_heading(
-                    "Active Noise Control Mode",
-                    "Choose how your headset filters or passes ambient sound",
+                    t(lang, "Active Noise Control Mode", "Aktif Gürültü Kontrol Modu"),
+                    t(
+                        lang,
+                        "Choose how your headset filters or passes ambient sound",
+                        "Kulaklığınızın ortam sesini nasıl filtreleyeceğini seçin",
+                    ),
                     pal,
                 ))
                 .child(self.render_noise_mode_grid(
                     content_w,
                     caps.anc_adaptive,
                     [
-                        "Dynamically adapts to ambient noise",
-                        "Fine-tune isolation manually",
-                        "Natural ambient pass-through",
-                        "Disable active processing",
+                        t(
+                            lang,
+                            "Dynamically adapts to ambient noise",
+                            "Ortam gürültüsüne dinamik uyum sağlar",
+                        ),
+                        t(
+                            lang,
+                            "Fine-tune isolation manually",
+                            "Yalıtımı manuel olarak ayarlayın",
+                        ),
+                        t(
+                            lang,
+                            "Natural ambient pass-through",
+                            "Doğal ortam sesi geçişi",
+                        ),
+                        t(
+                            lang,
+                            "Disable active processing",
+                            "Aktif işlemeyi kapat",
+                        ),
                     ],
                     pal,
                     cx,
@@ -42,8 +63,12 @@ impl SennheiserApp {
                             .justify_between()
                             .items_center()
                             .child(self.section_heading(
-                                "ANC ↔ Transparency Balance",
-                                "Continuous hardware blend between cancellation and ambient sound",
+                                t(lang, "ANC ↔ Transparency Balance", "ANC ↔ Şeffaflık Dengesi"),
+                                t(
+                                    lang,
+                                    "Continuous hardware blend between cancellation and ambient sound",
+                                    "Gürültü engelleme ile ortam sesi arasında sürekli donanım geçişi",
+                                ),
                                 pal,
                             ))
                             .child(
@@ -70,13 +95,21 @@ impl SennheiserApp {
                                 h_flex()
                                     .justify_between()
                                     .text_xs()
-                                    .child(div().text_color(pal.muted).child("0% · Full ANC"))
-                                    .child(div().text_color(pal.dim).child("50% · Balanced"))
-                                    .child(
-                                        div()
-                                            .text_color(pal.muted)
-                                            .child("100% · Full Transparency"),
-                                    ),
+                                    .child(div().text_color(pal.muted).child(t(
+                                        lang,
+                                        "0% · Full ANC",
+                                        "0% · Tam ANC",
+                                    )))
+                                    .child(div().text_color(pal.dim).child(t(
+                                        lang,
+                                        "50% · Balanced",
+                                        "50% · Dengeli",
+                                    )))
+                                    .child(div().text_color(pal.muted).child(t(
+                                        lang,
+                                        "100% · Full Transparency",
+                                        "100% · Tam Şeffaflık",
+                                    ))),
                             ),
                     ),
             );
@@ -91,8 +124,16 @@ impl SennheiserApp {
                             .justify_between()
                             .items_center()
                             .child(self.section_heading(
-                                "Dedicated Transparency Level",
-                                "Independent ambient gain supported on MOMENTUM 5 and MTW models",
+                                t(
+                                    lang,
+                                    "Dedicated Transparency Level",
+                                    "Ayrı Şeffaflık Seviyesi",
+                                ),
+                                t(
+                                    lang,
+                                    "Independent ambient gain supported on MOMENTUM 5 and MTW models",
+                                    "MOMENTUM 5 ve MTW modellerinde desteklenen bağımsız ortam kazancı",
+                                ),
                                 pal,
                             ))
                             .child(
@@ -116,8 +157,16 @@ impl SennheiserApp {
         page = page.child(
             self.glass_card(pal)
                 .child(self.section_heading(
-                    "Wind Noise Reduction & Ambient Behavior",
-                    "Reduce outdoor wind turbulence and configure transparency pause",
+                    t(
+                        lang,
+                        "Wind Noise Reduction & Ambient Behavior",
+                        "Rüzgar Gürültüsü Azaltma & Ortam Davranışı",
+                    ),
+                    t(
+                        lang,
+                        "Reduce outdoor wind turbulence and configure transparency pause",
+                        "Dış ortam rüzgar uğultusunu azaltın ve şeffaflık duraklatmayı ayarlayın",
+                    ),
                     pal,
                 ))
                 .child(
@@ -133,13 +182,21 @@ impl SennheiserApp {
                                         .text_sm()
                                         .font_medium()
                                         .text_color(pal.fg)
-                                        .child("Anti-Wind Reduction"),
+                                        .child(t(
+                                            lang,
+                                            "Anti-Wind Reduction",
+                                            "Rüzgar Azaltma",
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(pal.muted)
-                                        .child("Available modes automatically match your headset"),
+                                        .child(t(
+                                            lang,
+                                            "Available modes automatically match your headset",
+                                            "Kullanılabilir modlar kulaklığınıza göre otomatik seçilir",
+                                        )),
                                 ),
                         )
                         .child(h_flex().gap_1p5().children(
@@ -181,13 +238,21 @@ impl SennheiserApp {
                                             .text_sm()
                                             .font_medium()
                                             .text_color(pal.fg)
-                                            .child("Pause Audio on Transparency"),
+                                            .child(t(
+                                                lang,
+                                                "Pause Audio on Transparency",
+                                                "Şeffaflıkta Sesi Duraklat",
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(pal.muted)
-                                            .child("Automatically pause playback when activating Transparency"),
+                                            .child(t(
+                                                lang,
+                                                "Automatically pause playback when activating Transparency",
+                                                "Şeffaflık modu açıldığında oynatmayı otomatik duraklat",
+                                            )),
                                     ),
                             )
                             .child(

@@ -50,26 +50,43 @@ pub fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join(APP_DIR).join(SETTINGS_FILE))
 }
 
+pub fn write_file_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!(".{n}.tmp.{}", std::process::id()))
+        .unwrap_or_else(|| format!(".tmp.{}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, contents)?;
+    std::fs::rename(&tmp_path, path)
+}
+
 pub fn load_settings() -> AppSettings {
     let Some(path) = settings_path() else {
         return AppSettings::default();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = std::fs::read_to_string(&path) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    match serde_json::from_str(&text) {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!("Failed to parse settings at {}: {err}", path.display());
+            AppSettings::default()
+        }
+    }
 }
 
 pub fn save_settings(settings: &AppSettings) -> std::io::Result<()> {
     let Some(path) = settings_path() else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, json)
+    write_file_atomic(&path, &json)
 }
 
 pub fn autostart_path() -> Option<PathBuf> {
@@ -149,16 +166,6 @@ fn noise_mode_to_str(mode: NoiseMode) -> &'static str {
         NoiseMode::CustomAnc => "custom",
         NoiseMode::Transparency => "transparency",
         NoiseMode::Off => "off",
-    }
-}
-
-fn noise_mode_from_str(s: &str) -> Option<NoiseMode> {
-    match s.to_ascii_lowercase().as_str() {
-        "adaptive" => Some(NoiseMode::AdaptiveAnc),
-        "custom" => Some(NoiseMode::CustomAnc),
-        "transparency" => Some(NoiseMode::Transparency),
-        "off" => Some(NoiseMode::Off),
-        _ => None,
     }
 }
 
@@ -265,7 +272,7 @@ pub fn apply_headset_backup(
     state: &HeadsetState,
     profile: &HeadsetProfileBackup,
 ) -> Result<(), TransportError> {
-    if let Some(mode) = noise_mode_from_str(&profile.noise_mode) {
+    if let Some(mode) = crate::dbus::parse_noise_mode_str(&profile.noise_mode) {
         client.set_noise_mode(mode, &state.anc_modes)?;
     }
     client.set_anc_level(profile.anc_level.min(100))?;

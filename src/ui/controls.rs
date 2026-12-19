@@ -1,6 +1,7 @@
 use super::*;
 
 impl SennheiserApp {
+    #[allow(clippy::too_many_arguments)]
     fn render_toggle_row(
         &self,
         id: &'static str,
@@ -449,8 +450,8 @@ impl SennheiserApp {
                     t(lang, "Per-App Audio Profiles", "Uygulamaya Özel Profiller"),
                     t(
                         lang,
-                        "Apply EQ/ANC rules from settings.json for active PipeWire apps",
-                        "Aktif PipeWire uygulamaları için settings.json kurallarını uygula",
+                        "Apply EQ/ANC rules for active PipeWire apps",
+                        "Aktif PipeWire uygulamaları için EQ/ANC kuralları uygula",
                     ),
                     auto_profiles_on,
                     pal,
@@ -467,13 +468,112 @@ impl SennheiserApp {
                     },
                     cx,
                 ))
+                .when(auto_profiles_on, |el| {
+                    let mut list = v_flex().w_full().gap_1p5().pb_2();
+                    for (idx, rule) in self.settings.app_profiles.iter().enumerate() {
+                        let mode_label = rule
+                            .noise_mode
+                            .as_deref()
+                            .unwrap_or("keep");
+                        let pattern = rule.app_pattern.clone();
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(pal.card_sunken)
+                                .border_1()
+                                .border_color(pal.border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(pal.fg)
+                                        .child(pattern),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(self.pill_button(
+                                            format!("app-rule-mode-{idx}").into(),
+                                            mode_label.to_string(),
+                                            rule.noise_mode.is_some(),
+                                            false,
+                                            pal,
+                                            move |this, _, _, cx| {
+                                                if let Some(r) =
+                                                    this.settings.app_profiles.get_mut(idx)
+                                                {
+                                                    r.noise_mode =
+                                                        match r.noise_mode.as_deref() {
+                                                            None => Some("adaptive".into()),
+                                                            Some("adaptive") => {
+                                                                Some("custom".into())
+                                                            }
+                                                            Some("custom") => {
+                                                                Some("transparency".into())
+                                                            }
+                                                            Some("transparency") => {
+                                                                Some("off".into())
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                    let _ = save_settings(&this.settings);
+                                                    cx.notify();
+                                                }
+                                            },
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .id(("app-rule-del", idx))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .text_xs()
+                                                .text_color(pal.muted)
+                                                .hover(|s| s.text_color(pal.danger))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if idx < this.settings.app_profiles.len() {
+                                                        this.settings.app_profiles.remove(idx);
+                                                        let _ = save_settings(&this.settings);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("×"),
+                                        ),
+                                ),
+                        );
+                    }
+                    if self.settings.app_profiles.is_empty() {
+                        list = list.child(self.pill_button(
+                            "app-rules-reset".into(),
+                            t(lang, "Restore Default Rules", "Varsayılan Kuralları Yükle"),
+                            false,
+                            false,
+                            pal,
+                            |this, _, _, cx| {
+                                this.settings.app_profiles =
+                                    crate::pipewire::default_app_profiles();
+                                let _ = save_settings(&this.settings);
+                                cx.notify();
+                            },
+                            cx,
+                        ));
+                    }
+                    el.child(list)
+                })
                 .child(self.render_toggle_row(
                     "scheduled-anc",
                     t(lang, "Scheduled ANC Profiles", "Zamanlanmış ANC Profilleri"),
                     t(
                         lang,
-                        "Switch ANC by time window (rules in settings.json)",
-                        "Saat dilimine göre ANC değiştir (kurallar settings.json içinde)",
+                        "Switch ANC automatically by local time window",
+                        "Yerel saat dilimine göre ANC modunu otomatik değiştir",
                     ),
                     schedule_on,
                     pal,
@@ -489,13 +589,106 @@ impl SennheiserApp {
                         cx.notify();
                     },
                     cx,
-                ));
+                ))
+                .when(schedule_on, |el| {
+                    let mut list = v_flex().w_full().gap_1p5().pb_2();
+                    for (idx, rule) in self.settings.schedule_rules.iter().enumerate() {
+                        let summary = format!(
+                            "{} · {:02}:{:02}–{:02}:{:02}",
+                            rule.name,
+                            rule.start_hour,
+                            rule.start_minute,
+                            rule.end_hour,
+                            rule.end_minute
+                        );
+                        let mode_label = rule.noise_mode.clone();
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(pal.card_sunken)
+                                .border_1()
+                                .border_color(pal.border)
+                                .child(div().text_xs().text_color(pal.fg).child(summary))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(self.pill_button(
+                                            format!("sched-rule-mode-{idx}").into(),
+                                            mode_label,
+                                            true,
+                                            false,
+                                            pal,
+                                            move |this, _, _, cx| {
+                                                if let Some(r) =
+                                                    this.settings.schedule_rules.get_mut(idx)
+                                                {
+                                                    r.noise_mode = match r.noise_mode.as_str() {
+                                                        "adaptive" => "custom".into(),
+                                                        "custom" => "transparency".into(),
+                                                        "transparency" => "off".into(),
+                                                        _ => "adaptive".into(),
+                                                    };
+                                                    let _ = save_settings(&this.settings);
+                                                    cx.notify();
+                                                }
+                                            },
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .id(("sched-rule-del", idx))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .text_xs()
+                                                .text_color(pal.muted)
+                                                .hover(|s| s.text_color(pal.danger))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if idx < this.settings.schedule_rules.len() {
+                                                        this.settings.schedule_rules.remove(idx);
+                                                        let _ = save_settings(&this.settings);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("×"),
+                                        ),
+                                ),
+                        );
+                    }
+                    if self.settings.schedule_rules.is_empty() {
+                        list = list.child(self.pill_button(
+                            "sched-rules-reset".into(),
+                            t(
+                                lang,
+                                "Restore Default Schedule",
+                                "Varsayılan Zamanlamayı Yükle",
+                            ),
+                            false,
+                            false,
+                            pal,
+                            |this, _, _, cx| {
+                                this.settings.schedule_rules =
+                                    crate::scheduler::default_schedule_rules();
+                                let _ = save_settings(&this.settings);
+                                cx.notify();
+                            },
+                            cx,
+                        ));
+                    }
+                    el.child(list)
+                });
 
         // Read-only Firmware Status + Battery Health Sparkline + GAIA Packet Inspector
         let fw_status = crate::firmware::check_firmware(self.state.model, self.state.firmware);
         let fw_is_update = matches!(fw_status, crate::firmware::FirmwareStatus::UpdateAvailable { .. });
-        let samples = crate::history::load_history();
-        let stats = crate::history::compute_stats(&samples);
+        let samples = &self.cached_battery_history;
+        let stats = crate::history::compute_stats(samples);
         let recent_samples: Vec<u8> = samples
             .iter()
             .rev()
@@ -503,7 +696,7 @@ impl SennheiserApp {
             .rev()
             .map(|s| s.battery)
             .collect();
-        let packets = crate::inspector::recent_packets(8);
+        let packets = crate::inspector::recent_packets_filtered(8, self.inspector_filter);
 
         let mut sparkline = h_flex()
             .w_full()
@@ -644,6 +837,7 @@ impl SennheiserApp {
                     .w_full()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .pt_1()
                     .child(
                         div()
@@ -653,17 +847,75 @@ impl SennheiserApp {
                             .child(t(lang, "GAIA Packet Inspector", "GAIA Paket İnceleyici")),
                     )
                     .child(
-                        div()
-                            .id("clear-gaia-log")
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .hover(|s| s.text_color(pal.fg))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                crate::inspector::clear_packets();
-                                cx.notify();
-                            }))
-                            .child(t(lang, "Clear", "Temizle")),
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(self.pill_button(
+                                "gaia-flt-all".into(),
+                                t(lang, "All", "Tümü"),
+                                self.inspector_filter.is_none(),
+                                false,
+                                pal,
+                                |this, _, _, cx| {
+                                    this.inspector_filter = None;
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(self.pill_button(
+                                "gaia-flt-tx".into(),
+                                "TX",
+                                self.inspector_filter == Some(crate::inspector::PacketDirection::Tx),
+                                false,
+                                pal,
+                                |this, _, _, cx| {
+                                    this.inspector_filter =
+                                        Some(crate::inspector::PacketDirection::Tx);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(self.pill_button(
+                                "gaia-flt-rx".into(),
+                                "RX",
+                                self.inspector_filter == Some(crate::inspector::PacketDirection::Rx),
+                                false,
+                                pal,
+                                |this, _, _, cx| {
+                                    this.inspector_filter =
+                                        Some(crate::inspector::PacketDirection::Rx);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(self.pill_button(
+                                "gaia-flt-blk".into(),
+                                "BLK",
+                                self.inspector_filter
+                                    == Some(crate::inspector::PacketDirection::Blocked),
+                                false,
+                                pal,
+                                |this, _, _, cx| {
+                                    this.inspector_filter =
+                                        Some(crate::inspector::PacketDirection::Blocked);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("clear-gaia-log")
+                                    .cursor_pointer()
+                                    .pl_1()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.text_color(pal.fg))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        crate::inspector::clear_packets();
+                                        cx.notify();
+                                    }))
+                                    .child(t(lang, "Clear", "Temizle")),
+                            ),
                     ),
             )
             .child(inspector_list);
