@@ -132,14 +132,34 @@ impl HeadsetState {
 /// High-level client wrapping a `GaiaTransport` with safe, model-aware operations.
 pub struct HeadsetClient {
     transport: Box<dyn GaiaTransport>,
+    detected_model: Option<DeviceModel>,
 }
 
 impl HeadsetClient {
     pub fn new(transport: Box<dyn GaiaTransport>) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            detected_model: None,
+        }
     }
 
     fn send(&mut self, cmd: u16, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
+        if self.detected_model == Some(DeviceModel::Momentum4)
+            && matches!(cmd, CMD_SET_BATTERY_PROTECTION | CMD_GET_BATTERY_PROTECTION)
+        {
+            let err = TransportError::Protocol(
+                crate::protocol::gaia::ProtocolError::BlockedCommand(VENDOR_SENNHEISER, cmd),
+            );
+            crate::inspector::record(
+                crate::inspector::PacketDirection::Blocked,
+                VENDOR_SENNHEISER,
+                cmd,
+                payload,
+                Some("Blocked on MOMENTUM 4 for hardware safety".into()),
+            );
+            return Err(err);
+        }
+
         crate::inspector::record(
             crate::inspector::PacketDirection::Tx,
             VENDOR_SENNHEISER,
@@ -180,6 +200,7 @@ impl HeadsetClient {
             .map(|p| decode_c_string(&p))
             .unwrap_or_else(|_| "Sennheiser GAIA".into());
         let model = DeviceModel::detect(&model_id);
+        self.detected_model = Some(model);
 
         let firmware = self
             .send(CMD_GET_FIRMWARE_VERSION, &[])
@@ -649,5 +670,49 @@ mod tests {
             assert_eq!(updated.eq_gains, vec![1.0, -1.5, 0.5, 2.0, 3.0]);
             assert!(!updated.touch_controls_enabled);
         }
+    }
+
+    #[test]
+    fn battery_protection_is_hard_blocked_on_momentum4() {
+        let mut client =
+            HeadsetClient::new(Box::new(SimulatedTransport::for_model(DeviceModel::Momentum4)));
+        let state = client.read_full_state().unwrap();
+        assert_eq!(state.model, DeviceModel::Momentum4);
+        assert!(matches!(
+            client.set_battery_protection(true),
+            Err(TransportError::Protocol(
+                crate::protocol::gaia::ProtocolError::BlockedCommand(_, CMD_SET_BATTERY_PROTECTION)
+            ))
+        ));
+    }
+
+    struct FailingTransport;
+
+    impl GaiaTransport for FailingTransport {
+        fn exchange(
+            &mut self,
+            _vendor: u16,
+            command: u16,
+            _payload: &[u8],
+        ) -> Result<crate::protocol::gaia::GaiaFrame, TransportError> {
+            Err(TransportError::Timeout(command))
+        }
+
+        fn description(&self) -> String {
+            "Failing test transport".into()
+        }
+
+        fn is_simulated(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn transport_timeout_propagates_from_commands() {
+        let mut client = HeadsetClient::new(Box::new(FailingTransport));
+        assert!(matches!(
+            client.set_bass_boost(true),
+            Err(TransportError::Timeout(_))
+        ));
     }
 }
