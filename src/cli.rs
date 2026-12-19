@@ -1,3 +1,7 @@
+use std::io::Write as _;
+use std::thread;
+use std::time::Duration;
+
 use serde::Serialize;
 
 use crate::device::{HeadsetClient, HeadsetState, NoiseMode};
@@ -7,14 +11,24 @@ use crate::protocol::presets::{
     export_presets_json, import_presets_json, load_all_presets, match_preset,
     parse_autoeq_graphic_eq, resample_gains, save_custom_presets,
 };
+use crate::settings::{
+    apply_headset_backup, export_backup_json, is_autostart_enabled, load_settings,
+    parse_backup_json, restore_local_backup, set_autostart,
+};
 use crate::transport::rfcomm::{RfcommTransport, discover_bluetooth_devices};
 use crate::transport::simulator::SimulatedTransport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
-    Status { json: bool },
+    Status {
+        json: bool,
+        waybar: bool,
+        watch_secs: Option<u64>,
+    },
     Anc { mode: NoiseMode },
+    AncCycle,
+    Shortcuts,
     EqList,
     EqGet { json: bool },
     EqSet { preset: String },
@@ -24,6 +38,16 @@ pub enum CliCommand {
     Bass { enabled: bool },
     Spatial { enabled: bool },
     BatteryHistory { json: bool },
+    BackupExport { path: Option<String> },
+    BackupImport { path: String },
+    Autostart { action: AutostartAction },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartAction {
+    Enable,
+    Disable,
+    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +57,7 @@ pub struct CliOptions {
 }
 
 #[derive(Debug, Serialize)]
-struct StatusOutput {
+pub struct StatusOutput {
     model: String,
     model_id: String,
     firmware: Option<String>,
@@ -78,6 +102,67 @@ impl From<(&HeadsetState, Option<&str>)> for StatusOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct WaybarOutput {
+    text: String,
+    tooltip: String,
+    class: String,
+    percentage: u8,
+}
+
+fn format_waybar_output(state: &HeadsetState, matched_preset: Option<&str>) -> WaybarOutput {
+    let pct = state.battery.unwrap_or(0);
+    let bat_label = state
+        .battery
+        .map(|b| if state.charging { format!("{b}% ⚡") } else { format!("{b}%") })
+        .unwrap_or_else(|| "—".into());
+    let mode = state.active_noise_mode();
+    let mode_short = match mode {
+        NoiseMode::AdaptiveAnc => "ANC",
+        NoiseMode::CustomAnc => "ANC*",
+        NoiseMode::Transparency => "TR",
+        NoiseMode::Off => "OFF",
+    };
+    let class = if !state.connected {
+        "disconnected"
+    } else if state.charging {
+        "charging"
+    } else if pct <= 20 {
+        "low"
+    } else {
+        match mode {
+            NoiseMode::AdaptiveAnc | NoiseMode::CustomAnc => "anc",
+            NoiseMode::Transparency => "transparency",
+            NoiseMode::Off => "off",
+        }
+    };
+    let icon = if state.charging { "󰂄" } else { "󰋋" };
+    let text = format!("{icon} {bat_label} · {mode_short}");
+    let tooltip = format!(
+        "{}\nBattery: {}\nCodec: {}\nNoise: {}\nEQ: {}",
+        state.model.display_name(),
+        bat_label,
+        state.codec.label(),
+        mode.label(),
+        matched_preset.unwrap_or("Custom"),
+    );
+    WaybarOutput {
+        text,
+        tooltip,
+        class: class.to_string(),
+        percentage: pct,
+    }
+}
+
+fn format_waybar_disconnected() -> WaybarOutput {
+    WaybarOutput {
+        text: "󰋐 —".to_string(),
+        tooltip: "No Sennheiser headset connected".to_string(),
+        class: "disconnected".to_string(),
+        percentage: 0,
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct EqOutput {
     preset: Option<String>,
     band_count: usize,
@@ -95,8 +180,9 @@ USAGE:
   sennheiser-control <COMMAND> [OPTIONS]  Run a headless CLI command
 
 COMMANDS:
-  status [--json]                         Show connected headset status
-  anc <adaptive|custom|transparency|off>  Switch noise control mode
+  status [--json|--waybar] [--watch [s]]  Show or stream headset status
+  anc <adaptive|custom|transparency|off|cycle>  Switch or cycle noise control mode
+  shortcuts                               Show global hotkey snippets (Hyprland/Sway/KDE)
   eq list                                 List built-in and custom EQ presets
   eq get [--json]                         Show active EQ gains and matched preset
   eq set <preset>                         Apply an EQ preset (case-insensitive)
@@ -106,6 +192,9 @@ COMMANDS:
   bass <on|off>                           Toggle Bass Boost
   spatial <on|off>                        Toggle Immersive / Spatial Audio
   battery-history [--json]                Show recorded battery history & stats
+  backup export [file]                    Export settings, presets & device state
+  backup import <file>                    Restore settings, presets & device state
+  autostart <on|off|status>               Manage XDG desktop autostart entry
   help                                    Show this help message
 
 OPTIONS:
@@ -155,6 +244,8 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
     let mut simulate: Option<DeviceModel> = None;
     let mut positional: Vec<&str> = Vec::new();
     let mut json = false;
+    let mut waybar = false;
+    let mut watch_secs: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -166,6 +257,20 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 }));
             }
             "--json" => json = true,
+            "--waybar" => waybar = true,
+            "--watch" => {
+                if let Some(next) = args.get(i + 1)
+                    && let Ok(secs) = next.parse::<u64>()
+                {
+                    if secs == 0 {
+                        return Err("--watch interval must be at least 1 second".into());
+                    }
+                    watch_secs = Some(secs);
+                    i += 1;
+                } else {
+                    watch_secs = Some(5);
+                }
+            }
             "--simulate" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err("missing value for --simulate".into());
@@ -176,6 +281,14 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             other => {
                 if let Some(val) = other.strip_prefix("--simulate=") {
                     simulate = Some(parse_model(val)?);
+                } else if let Some(val) = other.strip_prefix("--watch=") {
+                    let secs = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --watch interval '{val}'"))?;
+                    if secs == 0 {
+                        return Err("--watch interval must be at least 1 second".into());
+                    }
+                    watch_secs = Some(secs);
                 } else if other.starts_with('-') {
                     return Err(format!("unknown flag '{other}' (try --help)"));
                 } else {
@@ -196,16 +309,28 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             if positional.len() > 1 {
                 return Err(format!("unexpected argument '{}'", positional[1]));
             }
-            CliCommand::Status { json }
+            CliCommand::Status {
+                json,
+                waybar,
+                watch_secs,
+            }
         }
         "anc" => {
             let Some(mode_arg) = positional.get(1) else {
-                return Err("missing mode for 'anc' (expected: adaptive, custom, transparency, off)".into());
+                return Err(
+                    "missing mode for 'anc' (expected: adaptive, custom, transparency, off, cycle)"
+                        .into(),
+                );
             };
-            CliCommand::Anc {
-                mode: parse_noise_mode(mode_arg)?,
+            if mode_arg.eq_ignore_ascii_case("cycle") {
+                CliCommand::AncCycle
+            } else {
+                CliCommand::Anc {
+                    mode: parse_noise_mode(mode_arg)?,
+                }
             }
         }
+        "shortcuts" => CliCommand::Shortcuts,
         "eq" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
             Some("list") => CliCommand::EqList,
             Some("get") => CliCommand::EqGet { json },
@@ -266,6 +391,41 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
         }
         "battery-history" => CliCommand::BatteryHistory { json },
+        "backup" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
+            Some("export") => CliCommand::BackupExport {
+                path: positional.get(2).map(|s| (*s).to_string()),
+            },
+            Some("import") => {
+                let Some(path) = positional.get(2) else {
+                    return Err("missing file path for 'backup import'".into());
+                };
+                CliCommand::BackupImport {
+                    path: (*path).to_string(),
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unknown backup subcommand '{other}' (expected: export, import)"
+                ));
+            }
+            None => return Err("missing backup subcommand (expected: export, import)".into()),
+        },
+        "autostart" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
+            Some("on") | Some("enable") | Some("enabled") => CliCommand::Autostart {
+                action: AutostartAction::Enable,
+            },
+            Some("off") | Some("disable") | Some("disabled") => CliCommand::Autostart {
+                action: AutostartAction::Disable,
+            },
+            Some("status") | None => CliCommand::Autostart {
+                action: AutostartAction::Status,
+            },
+            Some(other) => {
+                return Err(format!(
+                    "unknown autostart action '{other}' (expected: on, off, status)"
+                ));
+            }
+        },
         other => return Err(format!("unknown command '{other}' (try --help)")),
     };
 
@@ -399,64 +559,265 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
             }
             return Ok(());
         }
+        CliCommand::Shortcuts => {
+            println!(
+                "\
+Global shortcut snippets (calls the running GUI over D-Bus):
+
+# Hyprland (~/.config/hypr/hyprland.conf)
+bind = SUPER SHIFT, N, exec, sennheiser-control anc cycle
+
+# Sway (~/.config/sway/config)
+bindsym $mod+Shift+n exec sennheiser-control anc cycle
+
+# KDE Plasma / GNOME
+Command: sennheiser-control anc cycle
+Shortcut: Meta+Shift+N"
+            );
+            return Ok(());
+        }
+        CliCommand::Autostart { action } => {
+            match action {
+                AutostartAction::Enable => {
+                    set_autostart(true).map_err(|e| format!("failed to enable autostart: {e}"))?;
+                    println!("Autostart enabled");
+                }
+                AutostartAction::Disable => {
+                    set_autostart(false)
+                        .map_err(|e| format!("failed to disable autostart: {e}"))?;
+                    println!("Autostart disabled");
+                }
+                AutostartAction::Status => {
+                    println!(
+                        "Autostart: {}",
+                        if is_autostart_enabled() {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    );
+                }
+            }
+            return Ok(());
+        }
+        CliCommand::BackupExport { path } => {
+            let settings = load_settings();
+            let presets = load_all_presets();
+            let state = connect_cli_client(opts.simulate).ok().map(|(_, s)| s);
+            let json = export_backup_json(&settings, &presets, state.as_ref())?;
+            if let Some(p) = path {
+                std::fs::write(p, json).map_err(|e| format!("could not write '{p}': {e}"))?;
+                println!("Exported backup -> {p}");
+            } else {
+                println!("{json}");
+            }
+            return Ok(());
+        }
+        CliCommand::BackupImport { path } => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("could not read '{path}': {e}"))?;
+            let backup = parse_backup_json(&text)?;
+            let added = restore_local_backup(&backup)?;
+            if let Some(ref profile) = backup.headset
+                && let Ok((mut client, state)) = connect_cli_client(opts.simulate)
+            {
+                apply_headset_backup(&mut client, &state, profile)
+                    .map_err(|e| format!("settings restored, but device apply failed: {e}"))?;
+                println!(
+                    "Restored settings, {added} new preset(s), and headset profile from {path}"
+                );
+            } else {
+                println!("Restored settings and {added} new preset(s) from {path}");
+            }
+            return Ok(());
+        }
+        CliCommand::Status {
+            json,
+            waybar,
+            watch_secs,
+        } => {
+            let print_status = |state: &HeadsetState| -> Result<(), String> {
+                let presets = load_all_presets();
+                let matched = match_preset(&presets, &state.eq_gains);
+                if *waybar {
+                    let out = format_waybar_output(state, matched);
+                    println!(
+                        "{}",
+                        serde_json::to_string(&out).map_err(|e| e.to_string())?
+                    );
+                } else if *json {
+                    let out = StatusOutput::from((state, matched));
+                    let serialized = if watch_secs.is_some() {
+                        serde_json::to_string(&out)
+                    } else {
+                        serde_json::to_string_pretty(&out)
+                    };
+                    println!("{}", serialized.map_err(|e| e.to_string())?);
+                } else {
+                    let fw = state
+                        .firmware
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "unknown".into());
+                    let bat = state
+                        .battery
+                        .map(|b| {
+                            if state.charging {
+                                format!("{b}% (charging)")
+                            } else {
+                                format!("{b}%")
+                            }
+                        })
+                        .unwrap_or_else(|| "unknown".into());
+                    let sim_tag = if state.simulated { " [simulated]" } else { "" };
+                    println!("{}{}", state.model.display_name(), sim_tag);
+                    println!("  Model ID : {}", state.model_id);
+                    println!("  Firmware : {}", fw);
+                    println!("  Battery  : {}", bat);
+                    println!("  Codec    : {}", state.codec.label());
+                    println!("  ANC Mode : {}", state.active_noise_mode().label());
+                    println!("  EQ       : {}", matched.unwrap_or("Custom"));
+                    println!(
+                        "  Bass Boost: {}",
+                        if state.bass_boost { "On" } else { "Off" }
+                    );
+                    if state.capabilities.spatial_audio {
+                        println!(
+                            "  Spatial  : {}",
+                            if state.immersive_audio { "On" } else { "Off" }
+                        );
+                    }
+                }
+                let _ = std::io::stdout().flush();
+                Ok(())
+            };
+
+            if let Some(interval) = *watch_secs {
+                let mut active_client: Option<HeadsetClient> = None;
+                loop {
+                    let snapshot = match active_client.as_mut() {
+                        Some(client) => match client.read_full_state() {
+                            Ok(s) => Ok(s),
+                            Err(_) => {
+                                active_client = None;
+                                connect_cli_client(opts.simulate).map(|(c, s)| {
+                                    active_client = Some(c);
+                                    s
+                                })
+                            }
+                        },
+                        None => connect_cli_client(opts.simulate).map(|(c, s)| {
+                            active_client = Some(c);
+                            s
+                        }),
+                    };
+                    match snapshot {
+                        Ok(state) => print_status(&state)?,
+                        Err(_) if *waybar => {
+                            let out = format_waybar_disconnected();
+                            println!(
+                                "{}",
+                                serde_json::to_string(&out).map_err(|e| e.to_string())?
+                            );
+                            let _ = std::io::stdout().flush();
+                        }
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                        }
+                    }
+                    thread::sleep(Duration::from_secs(interval));
+                }
+            } else if *waybar {
+                match connect_cli_client(opts.simulate) {
+                    Ok((_, state)) => print_status(&state)?,
+                    Err(_) => {
+                        let out = format_waybar_disconnected();
+                        println!(
+                            "{}",
+                            serde_json::to_string(&out).map_err(|e| e.to_string())?
+                        );
+                    }
+                }
+            } else {
+                // Prefer the running GUI's shared D-Bus service so we don't open a second RFCOMM socket.
+                if opts.simulate.is_none()
+                    && *json
+                    && let Some(dbus_json) = crate::dbus::client_get_status()
+                {
+                    println!("{dbus_json}");
+                    return Ok(());
+                }
+                let (_, state) = connect_cli_client(opts.simulate)?;
+                print_status(&state)?;
+            }
+            return Ok(());
+        }
         _ => {}
+    }
+
+    // For single-shot mutation commands without --simulate, forward to the running GUI over D-Bus if available.
+    if opts.simulate.is_none() {
+        match &opts.command {
+            CliCommand::Anc { mode } => {
+                if crate::dbus::client_set_noise_mode(*mode) == Some(true) {
+                    println!("Noise Control -> {} (via D-Bus)", mode.label());
+                    return Ok(());
+                }
+            }
+            CliCommand::AncCycle => {
+                if crate::dbus::client_cycle_noise_mode() == Some(true) {
+                    println!("Noise Control cycled (via D-Bus)");
+                    return Ok(());
+                }
+            }
+            CliCommand::EqSet { preset } => {
+                if crate::dbus::client_set_eq_preset(preset) == Some(true) {
+                    println!("EQ preset -> {} (via D-Bus)", preset);
+                    return Ok(());
+                }
+            }
+            CliCommand::Bass { enabled } => {
+                if crate::dbus::client_set_bass_boost(*enabled) == Some(true) {
+                    println!(
+                        "Bass Boost -> {} (via D-Bus)",
+                        if *enabled { "On" } else { "Off" }
+                    );
+                    return Ok(());
+                }
+            }
+            CliCommand::Spatial { enabled } => {
+                if crate::dbus::client_set_spatial_audio(*enabled) == Some(true) {
+                    println!(
+                        "Spatial Audio -> {} (via D-Bus)",
+                        if *enabled { "On" } else { "Off" }
+                    );
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
     }
 
     let (mut client, state) = connect_cli_client(opts.simulate)?;
     let presets = load_all_presets();
 
     match opts.command {
-        CliCommand::Status { json } => {
-            let matched = match_preset(&presets, &state.eq_gains);
-            if json {
-                let out = StatusOutput::from((&state, matched));
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
-            } else {
-                let fw = state
-                    .firmware
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unknown".into());
-                let bat = state
-                    .battery
-                    .map(|b| {
-                        if state.charging {
-                            format!("{b}% (charging)")
-                        } else {
-                            format!("{b}%")
-                        }
-                    })
-                    .unwrap_or_else(|| "unknown".into());
-                let sim_tag = if state.simulated { " [simulated]" } else { "" };
-                println!("{}{}", state.model.display_name(), sim_tag);
-                println!("  Model ID : {}", state.model_id);
-                println!("  Firmware : {}", fw);
-                println!("  Battery  : {}", bat);
-                println!("  Codec    : {}", state.codec.label());
-                println!("  ANC Mode : {}", state.active_noise_mode().label());
-                println!(
-                    "  EQ       : {}",
-                    matched.unwrap_or("Custom")
-                );
-                println!(
-                    "  Bass Boost: {}",
-                    if state.bass_boost { "On" } else { "Off" }
-                );
-                if state.capabilities.spatial_audio {
-                    println!(
-                        "  Spatial  : {}",
-                        if state.immersive_audio { "On" } else { "Off" }
-                    );
-                }
-            }
-        }
         CliCommand::Anc { mode } => {
             client
                 .set_noise_mode(mode, &state.anc_modes)
                 .map_err(|e| format!("failed to set ANC mode: {e}"))?;
             println!("Noise Control -> {}", mode.label());
+        }
+        CliCommand::AncCycle => {
+            let next = match state.active_noise_mode() {
+                NoiseMode::AdaptiveAnc => NoiseMode::CustomAnc,
+                NoiseMode::CustomAnc => NoiseMode::Transparency,
+                NoiseMode::Transparency => NoiseMode::Off,
+                NoiseMode::Off => NoiseMode::AdaptiveAnc,
+            };
+            client
+                .set_noise_mode(next, &state.anc_modes)
+                .map_err(|e| format!("failed to cycle ANC mode: {e}"))?;
+            println!("Noise Control -> {}", next.label());
         }
         CliCommand::EqGet { json } => {
             let matched = match_preset(&presets, &state.eq_gains);
@@ -512,11 +873,16 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
             println!("Spatial Audio -> {}", if enabled { "On" } else { "Off" });
         }
         CliCommand::Help
+        | CliCommand::Status { .. }
         | CliCommand::EqList
         | CliCommand::EqExport { .. }
         | CliCommand::EqImport { .. }
         | CliCommand::EqImportAutoEq { .. }
-        | CliCommand::BatteryHistory { .. } => unreachable!(),
+        | CliCommand::BatteryHistory { .. }
+        | CliCommand::BackupExport { .. }
+        | CliCommand::BackupImport { .. }
+        | CliCommand::Autostart { .. }
+        | CliCommand::Shortcuts => unreachable!(),
     }
 
     Ok(())
@@ -540,8 +906,60 @@ mod tests {
         let opts = parse_args(&args(&["status", "--json", "--simulate", "m5"]))
             .unwrap()
             .unwrap();
-        assert_eq!(opts.command, CliCommand::Status { json: true });
+        assert_eq!(
+            opts.command,
+            CliCommand::Status {
+                json: true,
+                waybar: false,
+                watch_secs: None,
+            }
+        );
         assert_eq!(opts.simulate, Some(DeviceModel::Momentum5));
+    }
+
+    #[test]
+    fn parses_waybar_watch_backup_and_autostart() {
+        let waybar = parse_args(&args(&["status", "--waybar", "--watch", "3"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            waybar.command,
+            CliCommand::Status {
+                json: false,
+                waybar: true,
+                watch_secs: Some(3),
+            }
+        );
+
+        let backup = parse_args(&args(&["backup", "export", "my.json"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            backup.command,
+            CliCommand::BackupExport {
+                path: Some("my.json".into())
+            }
+        );
+
+        let autostart = parse_args(&args(&["autostart", "on"])).unwrap().unwrap();
+        assert_eq!(
+            autostart.command,
+            CliCommand::Autostart {
+                action: AutostartAction::Enable
+            }
+        );
+    }
+
+    #[test]
+    fn formats_waybar_json_output() {
+        let mut client = HeadsetClient::new(Box::new(SimulatedTransport::for_model(
+            DeviceModel::Momentum5,
+        )));
+        let state = client.read_full_state().unwrap();
+        let out = format_waybar_output(&state, Some("Flat"));
+        assert!(out.text.contains('%'));
+        assert!(out.tooltip.contains("MOMENTUM 5"));
+        assert!(out.tooltip.contains("EQ: Flat"));
     }
 
     #[test]

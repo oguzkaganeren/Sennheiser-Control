@@ -1,0 +1,364 @@
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::device::NoiseMode;
+
+/// User-configurable rule mapping an active PipeWire playback app to an ANC mode and/or EQ preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProfileRule {
+    pub app_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_preset: Option<String>,
+}
+
+pub fn default_app_profiles() -> Vec<AppProfileRule> {
+    vec![
+        AppProfileRule {
+            app_pattern: "discord".into(),
+            noise_mode: Some("transparency".into()),
+            eq_preset: Some("Podcast".into()),
+        },
+        AppProfileRule {
+            app_pattern: "zoom".into(),
+            noise_mode: Some("transparency".into()),
+            eq_preset: Some("Podcast".into()),
+        },
+        AppProfileRule {
+            app_pattern: "spotify".into(),
+            noise_mode: None,
+            eq_preset: Some("Bass Boost".into()),
+        },
+    ]
+}
+
+/// Snapshot of relevant live PipeWire audio graph state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipeWireSnapshot {
+    pub active_playback_apps: Vec<String>,
+    pub mic_active: bool,
+    pub bluez_codec: Option<String>,
+    pub available: bool,
+}
+
+impl PipeWireSnapshot {
+    /// Returns a compact human-readable codec name (e.g. `aptx_adaptive` → `aptX Adaptive`).
+    pub fn formatted_codec(&self) -> Option<String> {
+        let raw = self.bluez_codec.as_deref()?;
+        let label = match raw.to_ascii_lowercase().as_str() {
+            "aptx_adaptive" | "aptx-adaptive" => "aptX Adaptive",
+            "aptx_hd" | "aptx-hd" => "aptX HD",
+            "aptx_ll" | "aptx-ll" => "aptX LL",
+            "aptx" => "aptX",
+            "ldac" => "LDAC",
+            "aac" => "AAC",
+            "sbc_xq" | "sbc-xq" => "SBC-XQ",
+            "sbc" => "SBC",
+            "msbc" => "mSBC (HFP)",
+            "cvsd" => "CVSD (HFP)",
+            other => return Some(other.to_string()),
+        };
+        Some(label.to_string())
+    }
+}
+
+/// Queries the running PipeWire graph via `pw-dump` (returns `available: false` if unavailable).
+pub fn query_pipewire() -> PipeWireSnapshot {
+    let Ok(output) = Command::new("pw-dump").output() else {
+        return PipeWireSnapshot::default();
+    };
+    if !output.status.success() {
+        return PipeWireSnapshot::default();
+    }
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        return PipeWireSnapshot::default();
+    };
+    parse_pw_dump(text)
+}
+
+/// Parses `pw-dump` JSON output into active playback apps, mic activity, and BlueZ codec.
+pub fn parse_pw_dump(json: &str) -> PipeWireSnapshot {
+    let Ok(items) = serde_json::from_str::<Vec<Value>>(json) else {
+        return PipeWireSnapshot::default();
+    };
+
+    let mut snap = PipeWireSnapshot {
+        available: true,
+        ..Default::default()
+    };
+
+    for item in items {
+        let obj_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if obj_type != "PipeWire:Interface:Node" {
+            continue;
+        }
+        let Some(info) = item.get("info") else {
+            continue;
+        };
+        let state = info.get("state").and_then(Value::as_str).unwrap_or("");
+        let Some(props) = info.get("props") else {
+            continue;
+        };
+        let media_class = props
+            .get("media.class")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // Capture active Bluetooth sink codec
+        if media_class == "Audio/Sink"
+            && let Some(codec) = props.get("api.bluez5.codec").and_then(Value::as_str)
+            && !codec.is_empty()
+            && (state == "running" || snap.bluez_codec.is_none())
+        {
+            snap.bluez_codec = Some(codec.to_string());
+        }
+
+        // Only consider actively running streams for automation
+        if state != "running" {
+            continue;
+        }
+
+        if media_class == "Stream/Input/Audio" {
+            snap.mic_active = true;
+        } else if media_class == "Stream/Output/Audio" {
+            let app_name = props
+                .get("application.name")
+                .or_else(|| props.get("node.name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = app_name
+                && !snap
+                    .active_playback_apps
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                snap.active_playback_apps.push(name.to_string());
+            }
+        }
+    }
+
+    snap
+}
+
+/// Automation actions emitted on PipeWire state transitions (fired once per transition).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeWireAction {
+    SetNoiseMode { mode: NoiseMode, reason: String },
+    SetEqPreset { preset: String, reason: String },
+}
+
+/// Tracks mic activity and active app profile rule so commands only fire on transitions.
+#[derive(Debug, Default)]
+pub struct PipeWireAutomator {
+    mic_was_active: bool,
+    saved_noise_mode: Option<NoiseMode>,
+    last_matched_rule: Option<String>,
+}
+
+impl PipeWireAutomator {
+    pub fn evaluate(
+        &mut self,
+        snap: &PipeWireSnapshot,
+        current_noise_mode: NoiseMode,
+        auto_mic_transparency: bool,
+        auto_app_profiles: bool,
+        rules: &[AppProfileRule],
+    ) -> Vec<PipeWireAction> {
+        let mut actions = Vec::new();
+        if !snap.available {
+            return actions;
+        }
+
+        // 1. Microphone auto-transparency (highest priority while in a call)
+        if auto_mic_transparency {
+            if snap.mic_active && !self.mic_was_active {
+                self.mic_was_active = true;
+                if current_noise_mode != NoiseMode::Transparency {
+                    self.saved_noise_mode = Some(current_noise_mode);
+                    actions.push(PipeWireAction::SetNoiseMode {
+                        mode: NoiseMode::Transparency,
+                        reason: "Microphone active".into(),
+                    });
+                }
+                return actions;
+            } else if !snap.mic_active && self.mic_was_active {
+                self.mic_was_active = false;
+                if let Some(prev) = self.saved_noise_mode.take() {
+                    actions.push(PipeWireAction::SetNoiseMode {
+                        mode: prev,
+                        reason: "Microphone idle — restored mode".into(),
+                    });
+                }
+            }
+        } else {
+            self.mic_was_active = snap.mic_active;
+            self.saved_noise_mode = None;
+        }
+
+        if snap.mic_active && auto_mic_transparency {
+            return actions;
+        }
+
+        // 2. Per-app EQ/ANC profiles
+        if !auto_app_profiles {
+            self.last_matched_rule = None;
+            return actions;
+        }
+
+        let matched = rules.iter().find(|rule| {
+            let pat = rule.app_pattern.to_ascii_lowercase();
+            !pat.is_empty()
+                && snap
+                    .active_playback_apps
+                    .iter()
+                    .any(|app| app.to_ascii_lowercase().contains(&pat))
+        });
+
+        match matched {
+            Some(rule) => {
+                if self.last_matched_rule.as_deref() == Some(rule.app_pattern.as_str()) {
+                    return actions;
+                }
+                self.last_matched_rule = Some(rule.app_pattern.clone());
+                let reason = format!("App profile: {}", rule.app_pattern);
+                if let Some(mode_str) = rule.noise_mode.as_deref()
+                    && let Some(mode) = crate::dbus::parse_noise_mode_str(mode_str)
+                {
+                    actions.push(PipeWireAction::SetNoiseMode {
+                        mode,
+                        reason: reason.clone(),
+                    });
+                }
+                if let Some(preset) = rule.eq_preset.as_deref()
+                    && !preset.trim().is_empty()
+                {
+                    actions.push(PipeWireAction::SetEqPreset {
+                        preset: preset.trim().to_string(),
+                        reason,
+                    });
+                }
+            }
+            None => {
+                self.last_matched_rule = None;
+            }
+        }
+
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pw_dump_nodes_and_bluez_codec() {
+        let sample = r#"[
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "api.bluez5.codec": "aptx_adaptive"
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Output/Audio",
+                        "application.name": "Spotify"
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Input/Audio",
+                        "application.name": "Discord"
+                    }
+                }
+            }
+        ]"#;
+
+        let snap = parse_pw_dump(sample);
+        assert!(snap.available);
+        assert!(snap.mic_active);
+        assert_eq!(snap.active_playback_apps, vec!["Spotify".to_string()]);
+        assert_eq!(snap.formatted_codec().as_deref(), Some("aptX Adaptive"));
+    }
+
+    #[test]
+    fn automator_switches_on_mic_and_restores_previous_mode() {
+        let mut auto = PipeWireAutomator::default();
+        let rules = default_app_profiles();
+
+        let call_snap = PipeWireSnapshot {
+            available: true,
+            mic_active: true,
+            active_playback_apps: vec!["Zoom".into()],
+            bluez_codec: None,
+        };
+        let actions = auto.evaluate(&call_snap, NoiseMode::AdaptiveAnc, true, true, &rules);
+        assert_eq!(
+            actions,
+            vec![PipeWireAction::SetNoiseMode {
+                mode: NoiseMode::Transparency,
+                reason: "Microphone active".into(),
+            }]
+        );
+
+        // No duplicate event while mic stays active
+        assert!(
+            auto.evaluate(&call_snap, NoiseMode::Transparency, true, true, &rules)
+                .is_empty()
+        );
+
+        // Restores Adaptive ANC when call ends
+        let idle_snap = PipeWireSnapshot {
+            available: true,
+            mic_active: false,
+            active_playback_apps: vec![],
+            bluez_codec: None,
+        };
+        let restore = auto.evaluate(&idle_snap, NoiseMode::Transparency, true, true, &rules);
+        assert_eq!(
+            restore,
+            vec![PipeWireAction::SetNoiseMode {
+                mode: NoiseMode::AdaptiveAnc,
+                reason: "Microphone idle — restored mode".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn automator_applies_app_profile_once() {
+        let mut auto = PipeWireAutomator::default();
+        let rules = default_app_profiles();
+        let snap = PipeWireSnapshot {
+            available: true,
+            mic_active: false,
+            active_playback_apps: vec!["Spotify".into()],
+            bluez_codec: None,
+        };
+        let first = auto.evaluate(&snap, NoiseMode::AdaptiveAnc, false, true, &rules);
+        assert_eq!(
+            first,
+            vec![PipeWireAction::SetEqPreset {
+                preset: "Bass Boost".into(),
+                reason: "App profile: spotify".into(),
+            }]
+        );
+        let second = auto.evaluate(&snap, NoiseMode::AdaptiveAnc, false, true, &rules);
+        assert!(second.is_empty());
+    }
+}

@@ -18,17 +18,25 @@ use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::dbus::{DbusHandle, ExternalCommand, SharedSnapshot, spawn_service};
 use crate::desktop::DesktopNotifier;
 use crate::device::{HeadsetClient, HeadsetState, NoiseMode};
 use crate::history::record_sample;
+use crate::i18n::{Language, nav_subtitle, nav_title, t};
+use crate::pipewire::{PipeWireAction, PipeWireAutomator, PipeWireSnapshot, query_pipewire};
 use crate::protocol::commands::{AntiWindMode, AudioPromptMode, SoundMode};
 use crate::protocol::models::DeviceModel;
 use crate::protocol::presets::{
     EqPreset, load_all_presets, match_preset, resample_gains, save_custom_presets,
 };
+use crate::scheduler::{ScheduleEvaluator, current_local_hm};
+use crate::settings::{
+    AppSettings, is_autostart_enabled, load_settings, save_settings, set_autostart,
+};
 use crate::transport::DiscoveredDevice;
 use crate::transport::rfcomm::{RfcommTransport, discover_bluetooth_devices};
 use crate::transport::simulator::SimulatedTransport;
+use crate::tray::{TrayHandle, TrayState, spawn_tray};
 
 use self::eq_curve::{ambient_backdrop, eq_curve_canvas, headset_emblem_sized};
 
@@ -57,24 +65,22 @@ impl NavSection {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::NoiseControl => "Noise Control",
-            Self::Equalizer => "Equalizer",
-            Self::Controls => "Controls & Device",
-            Self::Connections => "Connections",
+            Self::Overview => "overview",
+            Self::NoiseControl => "noise",
+            Self::Equalizer => "eq",
+            Self::Controls => "controls",
+            Self::Connections => "connections",
         }
     }
 
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Overview => "Live telemetry, quick noise switching, and acoustic presets",
-            Self::NoiseControl => "Active noise cancellation, ambient pass-through, and wind reduction",
-            Self::Equalizer => "Multi-band parametric curve, presets, bass boost, and spatial audio",
-            Self::Controls => "Touch surfaces, wear sensors, call handling, and battery health",
-            Self::Connections => "Local Bluetooth RFCOMM devices, virtual simulator, and multipoint",
-        }
+    fn title_localized(self, lang: Language) -> &'static str {
+        nav_title(lang, self.key())
+    }
+
+    fn subtitle_localized(self, lang: Language) -> &'static str {
+        nav_subtitle(lang, self.key())
     }
 }
 
@@ -244,6 +250,13 @@ pub struct SennheiserApp {
     eq_ab_inactive: Option<Vec<f32>>,
     eq_ab_slot: char,
     notifier: DesktopNotifier,
+    settings: AppSettings,
+    autostart_enabled: bool,
+    dbus_handle: Option<DbusHandle>,
+    tray_handle: Option<TrayHandle>,
+    pipewire: PipeWireSnapshot,
+    pw_automator: PipeWireAutomator,
+    schedule_eval: ScheduleEvaluator,
     focus_handle: FocusHandle,
     _base_subscriptions: Vec<Subscription>,
     eq_subscriptions: Vec<Subscription>,
@@ -251,7 +264,9 @@ pub struct SennheiserApp {
 
 impl SennheiserApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        apply_kopuz_theme(true, Some(window), cx);
+        let settings = load_settings();
+        let autostart_enabled = is_autostart_enabled();
+        apply_kopuz_theme(settings.dark_mode, Some(window), cx);
 
         let presets = load_all_presets();
         let state = HeadsetState::disconnected();
@@ -313,6 +328,13 @@ impl SennheiserApp {
             },
         ));
 
+        let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalCommand>();
+        let preset_names: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
+        let initial_snapshot = SharedSnapshot::from_state(&state, None, preset_names.clone());
+        let initial_tray = TrayState::from_headset(&state, None, preset_names);
+        let dbus_handle = spawn_service(initial_snapshot, ext_tx.clone());
+        let tray_handle = spawn_tray(initial_tray, ext_tx);
+
         let mut app = Self {
             client,
             state,
@@ -322,7 +344,7 @@ impl SennheiserApp {
             status_message: "Scanning Bluetooth headsets...".into(),
             is_error_status: false,
             is_busy: true,
-            dark_mode: true,
+            dark_mode: settings.dark_mode,
             anc_slider,
             transparency_slider,
             eq_sliders: Vec::new(),
@@ -330,20 +352,51 @@ impl SennheiserApp {
             eq_drag_origin: None,
             eq_ab_inactive: None,
             eq_ab_slot: 'A',
-            notifier: DesktopNotifier::new(true),
+            notifier: DesktopNotifier::new(settings.notifications_enabled),
+            settings,
+            autostart_enabled,
+            dbus_handle,
+            tray_handle,
+            pipewire: PipeWireSnapshot::default(),
+            pw_automator: PipeWireAutomator::default(),
+            schedule_eval: ScheduleEvaluator::default(),
             focus_handle: cx.focus_handle(),
             _base_subscriptions: base_subscriptions,
             eq_subscriptions: Vec::new(),
         };
 
+        // Poll commands arriving from the system tray or D-Bus service.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let mut pending = Vec::new();
+                while let Ok(cmd) = ext_rx.try_recv() {
+                    pending.push(cmd);
+                }
+                if pending.is_empty() {
+                    continue;
+                }
+                let _ = this.update_in(cx, |this, window, cx| {
+                    for cmd in pending {
+                        this.handle_external_command(cmd, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+
         app.rebuild_eq_sliders(cx);
         app.focus_handle.focus(window, cx);
 
         // Run Bluetooth discovery + RFCOMM handshake off the UI thread so the window opens instantly.
+        let preferred_mac = app.settings.preferred_mac.clone();
         cx.spawn_in(window, async move |this, cx| {
             let bg = cx.background_executor().spawn(async move {
                 let discovered = discover_bluetooth_devices();
-                let (client_opt, state, status_message) = Self::initial_connection(&discovered);
+                let (client_opt, state, status_message) =
+                    Self::initial_connection(&discovered, preferred_mac.as_deref());
                 (discovered, client_opt, state, status_message)
             });
             let (discovered, client_opt, state, status_message) = bg.await;
@@ -356,6 +409,151 @@ impl SennheiserApp {
                 this.is_busy = false;
                 cx.notify();
             });
+        })
+        .detach();
+
+        // Periodically check for newly connected Sennheiser headsets when Auto-Reconnect is enabled.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(10))
+                    .await;
+
+                let should_check = this
+                    .update(cx, |this, _| {
+                        if this.settings.auto_reconnect
+                            && !this.is_busy
+                            && (this.state.simulated || !this.state.connected)
+                        {
+                            Some(this.settings.preferred_mac.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(preferred_mac) = should_check else {
+                    continue;
+                };
+
+                let found = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let discovered = discover_bluetooth_devices();
+                        let target = preferred_mac
+                            .as_deref()
+                            .and_then(|mac| {
+                                discovered
+                                    .iter()
+                                    .find(|d| d.connected && d.mac.eq_ignore_ascii_case(mac))
+                            })
+                            .or_else(|| {
+                                discovered
+                                    .iter()
+                                    .find(|d| d.connected && d.is_likely_sennheiser)
+                            });
+
+                        if let Some(dev) = target
+                            && let Ok(transport) = RfcommTransport::connect(&dev.mac)
+                        {
+                            let mac = dev.mac.clone();
+                            let mut client = HeadsetClient::new(Box::new(transport));
+                            if let Ok(state) = client.read_full_state() {
+                                return Some((discovered, mac, client, state));
+                            }
+                        }
+                        None
+                    })
+                    .await;
+
+                if let Some((discovered, mac, client, state)) = found {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let name = state.model.display_name();
+                        this.discovered = discovered;
+                        *this.client.lock().unwrap() = Some(client);
+                        this.apply_new_state(state, window, cx);
+                        this.settings.preferred_mac = Some(mac.clone());
+                        let _ = save_settings(&this.settings);
+                        this.status_message = format!("Auto-reconnected to {name} ({mac})");
+                        this.is_error_status = false;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+
+        // Periodically poll PipeWire for active playback apps, mic activity, and BlueZ codec.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let snap = cx
+                    .background_executor()
+                    .spawn(async move { query_pipewire() })
+                    .await;
+
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let actions = this.pw_automator.evaluate(
+                        &snap,
+                        this.state.active_noise_mode(),
+                        this.settings.auto_mic_transparency,
+                        this.settings.auto_app_profiles,
+                        &this.settings.app_profiles,
+                    );
+                    this.pipewire = snap;
+                    if !actions.is_empty() && this.state.connected {
+                        for action in actions {
+                            match action {
+                                PipeWireAction::SetNoiseMode { mode, reason } => {
+                                    this.set_noise_mode(mode, cx);
+                                    this.status_message = format!("{reason} → {}", mode.label());
+                                }
+                                PipeWireAction::SetEqPreset { preset, reason } => {
+                                    if let Some(found) = this
+                                        .presets
+                                        .iter()
+                                        .find(|p| p.name.eq_ignore_ascii_case(&preset))
+                                        .cloned()
+                                    {
+                                        this.apply_preset(found, window, cx);
+                                        this.status_message = format!("{reason} → EQ {preset}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+            }
+        })
+        .detach();
+
+        // Periodically evaluate scheduled ANC rules (every 30s).
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if !this.state.connected {
+                        return;
+                    }
+                    let (hour, minute) = current_local_hm();
+                    if let Some((mode, name)) = this.schedule_eval.evaluate(
+                        this.settings.schedule_enabled,
+                        &this.settings.schedule_rules,
+                        hour,
+                        minute,
+                    ) {
+                        this.set_noise_mode(mode, cx);
+                        this.status_message = format!("Schedule '{name}' → {}", mode.label());
+                    }
+                });
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+            }
         })
         .detach();
 
@@ -419,6 +617,67 @@ impl SennheiserApp {
         }
     }
 
+    fn sync_external_surfaces(&self) {
+        let matched = match_preset(&self.presets, &self.state.eq_gains);
+        let preset_names: Vec<String> = self.presets.iter().map(|p| p.name.clone()).collect();
+        if let Some(ref dbus) = self.dbus_handle {
+            dbus.update(&self.state, matched, preset_names.clone());
+        }
+        if let Some(ref tray) = self.tray_handle {
+            tray.update(TrayState::from_headset(&self.state, matched, preset_names));
+        }
+    }
+
+    fn handle_external_command(
+        &mut self,
+        cmd: ExternalCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            ExternalCommand::SetNoiseMode(mode) => self.set_noise_mode(mode, cx),
+            ExternalCommand::CycleNoiseMode => {
+                let next = match self.state.active_noise_mode() {
+                    NoiseMode::AdaptiveAnc => NoiseMode::CustomAnc,
+                    NoiseMode::CustomAnc => NoiseMode::Transparency,
+                    NoiseMode::Transparency => NoiseMode::Off,
+                    NoiseMode::Off => NoiseMode::AdaptiveAnc,
+                };
+                self.set_noise_mode(next, cx);
+            }
+            ExternalCommand::SetEqPreset(name) => {
+                if let Some(found) = self
+                    .presets
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&name))
+                    .cloned()
+                {
+                    self.apply_preset(found, window, cx);
+                }
+            }
+            ExternalCommand::SetBassBoost(enabled) => {
+                self.state.bass_boost = enabled;
+                self.run_command(
+                    format!("Bass Boost → {}", if enabled { "On" } else { "Off" }),
+                    move |c| c.set_bass_boost(enabled),
+                    cx,
+                );
+            }
+            ExternalCommand::SetSpatialAudio(enabled) => {
+                if self.state.capabilities.spatial_audio {
+                    self.state.immersive_audio = enabled;
+                    self.run_command(
+                        format!("Spatial Audio → {}", if enabled { "On" } else { "Off" }),
+                        move |c| c.set_immersive_audio(enabled),
+                        cx,
+                    );
+                }
+            }
+            ExternalCommand::Refresh => self.refresh_state(window, cx),
+            ExternalCommand::Quit => cx.quit(),
+        }
+    }
+
     fn apply_new_state(&mut self, state: HeadsetState, window: &mut Window, cx: &mut Context<Self>) {
         if state.connected && !state.simulated
             && let Some(level) = state.battery
@@ -437,14 +696,25 @@ impl SennheiserApp {
             self.rebuild_eq_sliders(cx);
         }
         self.sync_sliders_from_state(window, cx);
+        self.sync_external_surfaces();
     }
 
     fn initial_connection(
         discovered: &[DiscoveredDevice],
+        preferred_mac: Option<&str>,
     ) -> (Option<HeadsetClient>, HeadsetState, String) {
-        if let Some(dev) = discovered
-            .iter()
-            .find(|d| d.connected && d.is_likely_sennheiser)
+        let target = preferred_mac
+            .and_then(|mac| {
+                discovered
+                    .iter()
+                    .find(|d| d.connected && d.mac.eq_ignore_ascii_case(mac))
+            })
+            .or_else(|| {
+                discovered
+                    .iter()
+                    .find(|d| d.connected && d.is_likely_sennheiser)
+            });
+        if let Some(dev) = target
             && let Ok(transport) = RfcommTransport::connect(&dev.mac)
         {
             let mut client = HeadsetClient::new(Box::new(transport));
@@ -506,6 +776,7 @@ impl SennheiserApp {
                 self.is_error_status = true;
             }
         }
+        self.sync_external_surfaces();
         cx.notify();
     }
 
@@ -634,6 +905,8 @@ impl SennheiserApp {
                         let name = state.model.display_name();
                         *this.client.lock().unwrap() = Some(client);
                         this.apply_new_state(state, window, cx);
+                        this.settings.preferred_mac = Some(mac.clone());
+                        let _ = save_settings(&this.settings);
                         this.status_message = format!("Connected to {name} ({mac})");
                         this.is_error_status = false;
                     }
@@ -1013,6 +1286,26 @@ impl SennheiserApp {
                     )
                     .child(
                         div()
+                            .id("top-lang-btn")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.card)
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .hover(|s| s.bg(pal.card_elevated).text_color(pal.fg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.language = this.settings.language.toggled();
+                                let _ = save_settings(&this.settings);
+                                cx.notify();
+                            }))
+                            .child(self.settings.language.code()),
+                    )
+                    .child(
+                        div()
                             .id("top-theme-btn")
                             .cursor_pointer()
                             .px_2p5()
@@ -1026,6 +1319,8 @@ impl SennheiserApp {
                             .hover(|s| s.bg(pal.card_elevated).text_color(pal.fg))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dark_mode = !this.dark_mode;
+                                this.settings.dark_mode = this.dark_mode;
+                                let _ = save_settings(&this.settings);
                                 apply_kopuz_theme(this.dark_mode, Some(window), cx);
                                 cx.notify();
                             }))
@@ -1089,7 +1384,7 @@ impl SennheiserApp {
                                     .font_medium()
                                     .text_color(if active { pal.fg } else { pal.muted })
                                     .whitespace_nowrap()
-                                    .child(section.title()),
+                                    .child(section.title_localized(self.settings.language)),
                             ),
                     )
                     .when_some(badge, |el, text| {
@@ -1810,13 +2105,13 @@ impl Render for SennheiserApp {
                                                             .text_2xl()
                                                             .font_semibold()
                                                             .text_color(pal.fg)
-                                                            .child(self.nav.title()),
+                                                            .child(self.nav.title_localized(self.settings.language)),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_xs()
                                                             .text_color(pal.muted)
-                                                            .child(self.nav.subtitle()),
+                                                            .child(self.nav.subtitle_localized(self.settings.language)),
                                                     ),
                                             ),
                                     )

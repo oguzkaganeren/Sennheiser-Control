@@ -1,9 +1,17 @@
 mod cli;
+mod dbus;
 mod desktop;
 mod device;
+mod firmware;
 mod history;
+mod i18n;
+mod inspector;
+mod pipewire;
 mod protocol;
+mod scheduler;
+mod settings;
 mod transport;
+mod tray;
 mod ui;
 
 use gpui_kit::*;

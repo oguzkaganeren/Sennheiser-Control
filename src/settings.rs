@@ -1,0 +1,379 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::device::{HeadsetClient, HeadsetState, NoiseMode};
+use crate::i18n::Language;
+use crate::pipewire::{AppProfileRule, default_app_profiles};
+use crate::protocol::commands::{AudioPromptMode, SoundMode};
+use crate::protocol::presets::{EqPreset, import_presets_json, load_all_presets, save_custom_presets};
+use crate::scheduler::{ScheduleRule, default_schedule_rules};
+use crate::transport::TransportError;
+
+const APP_DIR: &str = "sennheiser-control";
+const SETTINGS_FILE: &str = "settings.json";
+const AUTOSTART_FILE: &str = "sennheiser-control.desktop";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub dark_mode: bool,
+    pub language: Language,
+    pub notifications_enabled: bool,
+    pub auto_reconnect: bool,
+    pub preferred_mac: Option<String>,
+    pub auto_mic_transparency: bool,
+    pub auto_app_profiles: bool,
+    pub app_profiles: Vec<AppProfileRule>,
+    pub schedule_enabled: bool,
+    pub schedule_rules: Vec<ScheduleRule>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            language: Language::En,
+            notifications_enabled: true,
+            auto_reconnect: true,
+            preferred_mac: None,
+            auto_mic_transparency: false,
+            auto_app_profiles: false,
+            app_profiles: default_app_profiles(),
+            schedule_enabled: false,
+            schedule_rules: default_schedule_rules(),
+        }
+    }
+}
+
+pub fn settings_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join(APP_DIR).join(SETTINGS_FILE))
+}
+
+pub fn load_settings() -> AppSettings {
+    let Some(path) = settings_path() else {
+        return AppSettings::default();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_settings(settings: &AppSettings) -> std::io::Result<()> {
+    let Some(path) = settings_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, json)
+}
+
+pub fn autostart_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("autostart").join(AUTOSTART_FILE))
+}
+
+pub fn is_autostart_enabled() -> bool {
+    autostart_path().is_some_and(|p| p.exists())
+}
+
+pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
+    let Some(path) = autostart_path() else {
+        return Ok(());
+    };
+    if !enabled {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let exec = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "sennheiser-control".to_string());
+    let desktop_entry = format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=Sennheiser Control\n\
+Comment=Linux desktop controller for Sennheiser Bluetooth headphones\n\
+Exec={exec}\n\
+Icon=sennheiser-control\n\
+Terminal=false\n\
+Categories=AudioVideo;Audio;Settings;\n\
+X-GNOME-Autostart-enabled=true\n"
+    );
+    std::fs::write(path, desktop_entry)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeadsetProfileBackup {
+    pub model: String,
+    pub noise_mode: String,
+    pub anc_level: u8,
+    pub transparency_level: u8,
+    pub transparency_pause: bool,
+    pub eq_gains: Vec<f32>,
+    pub bass_boost: bool,
+    pub sound_mode: String,
+    pub immersive_audio: bool,
+    pub head_tracking: bool,
+    pub battery_protection: bool,
+    pub sidetone: u8,
+    pub on_head_detection: bool,
+    pub smart_pause: bool,
+    pub auto_answer: bool,
+    pub comfort_call: bool,
+    pub touch_controls_enabled: bool,
+    pub auto_power_off_sec: u16,
+    pub audio_prompt_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigBackup {
+    pub version: u32,
+    pub settings: AppSettings,
+    pub custom_presets: Vec<EqPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headset: Option<HeadsetProfileBackup>,
+}
+
+fn noise_mode_to_str(mode: NoiseMode) -> &'static str {
+    match mode {
+        NoiseMode::AdaptiveAnc => "adaptive",
+        NoiseMode::CustomAnc => "custom",
+        NoiseMode::Transparency => "transparency",
+        NoiseMode::Off => "off",
+    }
+}
+
+fn noise_mode_from_str(s: &str) -> Option<NoiseMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "adaptive" => Some(NoiseMode::AdaptiveAnc),
+        "custom" => Some(NoiseMode::CustomAnc),
+        "transparency" => Some(NoiseMode::Transparency),
+        "off" => Some(NoiseMode::Off),
+        _ => None,
+    }
+}
+
+fn sound_mode_to_str(mode: SoundMode) -> &'static str {
+    match mode {
+        SoundMode::Off => "off",
+        SoundMode::Equalizer => "equalizer",
+        SoundMode::Podcast => "podcast",
+        SoundMode::SoundPersonalization => "personalization",
+    }
+}
+
+fn sound_mode_from_str(s: &str) -> Option<SoundMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "off" => Some(SoundMode::Off),
+        "equalizer" | "eq" => Some(SoundMode::Equalizer),
+        "podcast" => Some(SoundMode::Podcast),
+        "personalization" | "sound-personalization" => Some(SoundMode::SoundPersonalization),
+        _ => None,
+    }
+}
+
+fn prompt_mode_to_str(mode: AudioPromptMode) -> &'static str {
+    match mode {
+        AudioPromptMode::Off => "off",
+        AudioPromptMode::TonesOnly => "tones",
+        AudioPromptMode::TonesAndVoice => "tones-and-voice",
+    }
+}
+
+fn prompt_mode_from_str(s: &str) -> Option<AudioPromptMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "off" => Some(AudioPromptMode::Off),
+        "tones" => Some(AudioPromptMode::TonesOnly),
+        "tones-and-voice" => Some(AudioPromptMode::TonesAndVoice),
+        _ => None,
+    }
+}
+
+impl From<&HeadsetState> for HeadsetProfileBackup {
+    fn from(s: &HeadsetState) -> Self {
+        Self {
+            model: s.model.display_name().to_string(),
+            noise_mode: noise_mode_to_str(s.active_noise_mode()).to_string(),
+            anc_level: s.anc_level,
+            transparency_level: s.transparency_level,
+            transparency_pause: s.transparency_pause,
+            eq_gains: s.eq_gains.clone(),
+            bass_boost: s.bass_boost,
+            sound_mode: sound_mode_to_str(s.sound_mode).to_string(),
+            immersive_audio: s.immersive_audio,
+            head_tracking: s.head_tracking,
+            battery_protection: s.battery_protection,
+            sidetone: s.sidetone,
+            on_head_detection: s.on_head_detection,
+            smart_pause: s.smart_pause,
+            auto_answer: s.auto_answer,
+            comfort_call: s.comfort_call,
+            touch_controls_enabled: s.touch_controls_enabled,
+            auto_power_off_sec: s.auto_power_off_sec,
+            audio_prompt_mode: prompt_mode_to_str(s.audio_prompt_mode).to_string(),
+        }
+    }
+}
+
+pub fn export_backup_json(
+    settings: &AppSettings,
+    presets: &[EqPreset],
+    state: Option<&HeadsetState>,
+) -> Result<String, String> {
+    let custom_presets = presets.iter().filter(|p| !p.builtin).cloned().collect();
+    let backup = ConfigBackup {
+        version: 1,
+        settings: settings.clone(),
+        custom_presets,
+        headset: state.map(HeadsetProfileBackup::from),
+    };
+    serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())
+}
+
+pub fn parse_backup_json(json: &str) -> Result<ConfigBackup, String> {
+    let backup: ConfigBackup =
+        serde_json::from_str(json).map_err(|e| format!("invalid backup JSON: {e}"))?;
+    if backup.version == 0 || backup.version > 1 {
+        return Err(format!("unsupported backup version {}", backup.version));
+    }
+    Ok(backup)
+}
+
+/// Applies the settings and custom presets from a parsed backup to local disk.
+/// Returns the number of newly added custom presets.
+pub fn restore_local_backup(backup: &ConfigBackup) -> Result<usize, String> {
+    save_settings(&backup.settings).map_err(|e| format!("could not save settings: {e}"))?;
+    let mut presets = load_all_presets();
+    let presets_json = serde_json::to_string(&backup.custom_presets).map_err(|e| e.to_string())?;
+    let added = import_presets_json(&mut presets, &presets_json)?;
+    save_custom_presets(&presets).map_err(|e| format!("could not save presets: {e}"))?;
+    Ok(added)
+}
+
+/// Applies backed-up headset preferences to a connected device while respecting its capabilities.
+pub fn apply_headset_backup(
+    client: &mut HeadsetClient,
+    state: &HeadsetState,
+    profile: &HeadsetProfileBackup,
+) -> Result<(), TransportError> {
+    if let Some(mode) = noise_mode_from_str(&profile.noise_mode) {
+        client.set_noise_mode(mode, &state.anc_modes)?;
+    }
+    client.set_anc_level(profile.anc_level.min(100))?;
+    if state.capabilities.separate_transparency_level {
+        client.set_transparency_level(profile.transparency_level.min(100))?;
+    }
+    if state.capabilities.transparency_toggle {
+        client.set_transparency_pause(profile.transparency_pause)?;
+    }
+    if !profile.eq_gains.is_empty() {
+        let gains = crate::protocol::presets::resample_gains(
+            &profile.eq_gains,
+            state.eq_config.band_count,
+        );
+        client.apply_eq_curve(&gains)?;
+    }
+    if state.capabilities.bass_boost {
+        client.set_bass_boost(profile.bass_boost)?;
+    }
+    if let Some(sound_mode) = sound_mode_from_str(&profile.sound_mode) {
+        client.set_sound_mode(sound_mode)?;
+    }
+    if state.capabilities.spatial_audio {
+        client.set_immersive_audio(profile.immersive_audio)?;
+        client.set_head_tracking(profile.head_tracking)?;
+    }
+    if state.capabilities.battery_protection {
+        client.set_battery_protection(profile.battery_protection)?;
+    }
+    if state.capabilities.sidetone {
+        client.set_sidetone(profile.sidetone.min(100))?;
+    }
+    if state.capabilities.on_head_detection {
+        client.set_on_head_detection(profile.on_head_detection)?;
+    }
+    if state.capabilities.smart_pause {
+        client.set_smart_pause(profile.smart_pause)?;
+    }
+    if state.capabilities.auto_answer {
+        client.set_auto_answer(profile.auto_answer)?;
+    }
+    if state.capabilities.comfort_call {
+        client.set_comfort_call(profile.comfort_call)?;
+    }
+    if state.capabilities.touch_controls {
+        client.set_touch_controls(profile.touch_controls_enabled)?;
+    }
+    if state.capabilities.auto_power_off {
+        client.set_auto_power_off(profile.auto_power_off_sec)?;
+    }
+    if state.capabilities.audio_prompts
+        && let Some(mode) = prompt_mode_from_str(&profile.audio_prompt_mode)
+    {
+        client.set_audio_prompt_mode(mode)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::models::DeviceModel;
+    use crate::transport::simulator::SimulatedTransport;
+
+    #[test]
+    fn backup_roundtrip_preserves_settings_presets_and_headset_state() {
+        let mut client = HeadsetClient::new(Box::new(SimulatedTransport::for_model(
+            DeviceModel::Momentum5,
+        )));
+        let state = client.read_full_state().unwrap();
+        let settings = AppSettings {
+            dark_mode: false,
+            language: Language::Tr,
+            notifications_enabled: false,
+            auto_reconnect: true,
+            preferred_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            auto_mic_transparency: true,
+            auto_app_profiles: true,
+            app_profiles: default_app_profiles(),
+            schedule_enabled: true,
+            schedule_rules: default_schedule_rules(),
+        };
+        let presets = vec![
+            EqPreset {
+                name: "Flat".into(),
+                gains: vec![0.0; 5],
+                builtin: true,
+            },
+            EqPreset {
+                name: "My Custom".into(),
+                gains: vec![2.0, 1.0, 0.0, -1.0, 1.5],
+                builtin: false,
+            },
+        ];
+
+        let json = export_backup_json(&settings, &presets, Some(&state)).unwrap();
+        let parsed = parse_backup_json(&json).unwrap();
+
+        assert_eq!(parsed.settings, settings);
+        assert_eq!(parsed.custom_presets.len(), 1);
+        assert_eq!(parsed.custom_presets[0].name, "My Custom");
+        assert!(parsed.headset.is_some());
+        assert_eq!(parsed.headset.unwrap().model, "MOMENTUM 5");
+    }
+
+    #[test]
+    fn rejects_unsupported_backup_version() {
+        let json = r#"{"version":99,"settings":{},"custom_presets":[]}"#;
+        assert!(parse_backup_json(json).is_err());
+    }
+}

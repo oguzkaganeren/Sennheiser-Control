@@ -140,8 +140,37 @@ impl HeadsetClient {
     }
 
     fn send(&mut self, cmd: u16, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
-        let frame = self.transport.exchange(VENDOR_SENNHEISER, cmd, payload)?;
-        Ok(frame.payload)
+        crate::inspector::record(
+            crate::inspector::PacketDirection::Tx,
+            VENDOR_SENNHEISER,
+            cmd,
+            payload,
+            None,
+        );
+        match self.transport.exchange(VENDOR_SENNHEISER, cmd, payload) {
+            Ok(frame) => {
+                crate::inspector::record(
+                    crate::inspector::PacketDirection::Rx,
+                    frame.vendor,
+                    frame.command,
+                    &frame.payload,
+                    None,
+                );
+                Ok(frame.payload)
+            }
+            Err(err) => {
+                let dir = if matches!(
+                    err,
+                    TransportError::Protocol(crate::protocol::gaia::ProtocolError::BlockedCommand(_, _))
+                ) {
+                    crate::inspector::PacketDirection::Blocked
+                } else {
+                    crate::inspector::PacketDirection::Rx
+                };
+                crate::inspector::record(dir, VENDOR_SENNHEISER, cmd, &[], Some(err.to_string()));
+                Err(err)
+            }
+        }
     }
 
     /// Reads a complete, hardware-safe snapshot from the headset.

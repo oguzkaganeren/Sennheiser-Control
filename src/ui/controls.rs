@@ -13,20 +13,26 @@ impl SennheiserApp {
     ) -> impl IntoElement {
         h_flex()
             .w_full()
+            .min_w_0()
             .justify_between()
             .items_center()
+            .gap_3()
             .py_2p5()
             .border_b_1()
             .border_color(pal.border)
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .child(div().text_sm().font_medium().text_color(pal.fg).child(title))
                     .child(div().text_xs().text_color(pal.muted).child(desc)),
             )
             .child(
-                Switch::new(id)
-                    .checked(checked)
-                    .on_change(cx.listener(on_change)),
+                div().flex_shrink_0().child(
+                    Switch::new(id)
+                        .checked(checked)
+                        .on_change(cx.listener(on_change)),
+                ),
             )
     }
 
@@ -306,13 +312,54 @@ impl SennheiserApp {
         }
 
         let notifications_on = self.notifier.is_enabled();
+        let auto_reconnect_on = self.settings.auto_reconnect;
+        let autostart_on = self.autostart_enabled;
+        let auto_mic_on = self.settings.auto_mic_transparency;
+        let auto_profiles_on = self.settings.auto_app_profiles;
+        let schedule_on = self.settings.schedule_enabled;
+        let lang = self.settings.language;
+        let pw_summary = if !self.pipewire.available {
+            "PipeWire (pw-dump) not detected".to_string()
+        } else {
+            let apps = if self.pipewire.active_playback_apps.is_empty() {
+                "No active audio apps".to_string()
+            } else {
+                format!("Apps: {}", self.pipewire.active_playback_apps.join(", "))
+            };
+            let mic = if self.pipewire.mic_active {
+                "Mic: Active"
+            } else {
+                "Mic: Idle"
+            };
+            let codec = self
+                .pipewire
+                .formatted_codec()
+                .map(|c| format!("Codec: {c}"))
+                .unwrap_or_else(|| "Codec: —".to_string());
+            format!("{apps} · {mic} · {codec}")
+        };
+
         // Standalone card (not nested in a column card), stacked under the shorter left column.
         let desktop_card = self.glass_card(pal)
                 .child(self.section_heading(
                     "Desktop Integration",
-                    "Linux notifications for low battery, full charge, and codec changes",
+                    "Notifications, auto-reconnect, autostart, and PipeWire automation",
                     pal,
                 ))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(pal.card_sunken)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child(pw_summary),
+                )
                 .child(self.render_toggle_row(
                     "desktop-notifications",
                     "Desktop Notifications",
@@ -321,6 +368,8 @@ impl SennheiserApp {
                     pal,
                     |this, &checked, _, cx| {
                         this.notifier.set_enabled(checked);
+                        this.settings.notifications_enabled = checked;
+                        let _ = save_settings(&this.settings);
                         this.status_message = if checked {
                             "Desktop notifications enabled".into()
                         } else {
@@ -330,7 +379,294 @@ impl SennheiserApp {
                         cx.notify();
                     },
                     cx,
+                ))
+                .child(self.render_toggle_row(
+                    "auto-reconnect",
+                    "Auto-Reconnect",
+                    "Connect automatically when a paired headset appears on BlueZ",
+                    auto_reconnect_on,
+                    pal,
+                    |this, &checked, _, cx| {
+                        this.settings.auto_reconnect = checked;
+                        let _ = save_settings(&this.settings);
+                        this.status_message = if checked {
+                            "Auto-reconnect enabled".into()
+                        } else {
+                            "Auto-reconnect disabled".into()
+                        };
+                        this.is_error_status = false;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(self.render_toggle_row(
+                    "autostart-login",
+                    "Launch on Login",
+                    "Write XDG autostart desktop entry (~/.config/autostart/)",
+                    autostart_on,
+                    pal,
+                    |this, &checked, _, cx| {
+                        match set_autostart(checked) {
+                            Ok(()) => {
+                                this.autostart_enabled = checked;
+                                this.status_message = if checked {
+                                    "Autostart enabled".into()
+                                } else {
+                                    "Autostart disabled".into()
+                                };
+                                this.is_error_status = false;
+                            }
+                            Err(err) => {
+                                this.status_message = format!("Autostart update failed: {err}");
+                                this.is_error_status = true;
+                            }
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(self.render_toggle_row(
+                    "auto-mic-transparency",
+                    "Auto Transparency on Mic",
+                    "Switch to Transparency during calls and restore afterward",
+                    auto_mic_on,
+                    pal,
+                    |this, &checked, _, cx| {
+                        this.settings.auto_mic_transparency = checked;
+                        let _ = save_settings(&this.settings);
+                        this.status_message = if checked {
+                            "Auto Transparency on Mic enabled".into()
+                        } else {
+                            "Auto Transparency on Mic disabled".into()
+                        };
+                        this.is_error_status = false;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(self.render_toggle_row(
+                    "auto-app-profiles",
+                    t(lang, "Per-App Audio Profiles", "Uygulamaya Özel Profiller"),
+                    t(
+                        lang,
+                        "Apply EQ/ANC rules from settings.json for active PipeWire apps",
+                        "Aktif PipeWire uygulamaları için settings.json kurallarını uygula",
+                    ),
+                    auto_profiles_on,
+                    pal,
+                    |this, &checked, _, cx| {
+                        this.settings.auto_app_profiles = checked;
+                        let _ = save_settings(&this.settings);
+                        this.status_message = if checked {
+                            "Per-app audio profiles enabled".into()
+                        } else {
+                            "Per-app audio profiles disabled".into()
+                        };
+                        this.is_error_status = false;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(self.render_toggle_row(
+                    "scheduled-anc",
+                    t(lang, "Scheduled ANC Profiles", "Zamanlanmış ANC Profilleri"),
+                    t(
+                        lang,
+                        "Switch ANC by time window (rules in settings.json)",
+                        "Saat dilimine göre ANC değiştir (kurallar settings.json içinde)",
+                    ),
+                    schedule_on,
+                    pal,
+                    |this, &checked, _, cx| {
+                        this.settings.schedule_enabled = checked;
+                        let _ = save_settings(&this.settings);
+                        this.status_message = if checked {
+                            "Scheduled ANC profiles enabled".into()
+                        } else {
+                            "Scheduled ANC profiles disabled".into()
+                        };
+                        this.is_error_status = false;
+                        cx.notify();
+                    },
+                    cx,
                 ));
+
+        // Read-only Firmware Status + Battery Health Sparkline + GAIA Packet Inspector
+        let fw_status = crate::firmware::check_firmware(self.state.model, self.state.firmware);
+        let fw_is_update = matches!(fw_status, crate::firmware::FirmwareStatus::UpdateAvailable { .. });
+        let samples = crate::history::load_history();
+        let stats = crate::history::compute_stats(&samples);
+        let recent_samples: Vec<u8> = samples
+            .iter()
+            .rev()
+            .take(24)
+            .rev()
+            .map(|s| s.battery)
+            .collect();
+        let packets = crate::inspector::recent_packets(8);
+
+        let mut sparkline = h_flex()
+            .w_full()
+            .h(px(44.0))
+            .items_end()
+            .gap_1()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .bg(pal.card_sunken)
+            .border_1()
+            .border_color(pal.border);
+        if recent_samples.is_empty() {
+            sparkline = sparkline.items_center().child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "No hardware battery samples recorded yet.",
+                        "Henüz donanım pil örneği kaydedilmedi.",
+                    )),
+            );
+        } else {
+            for pct in recent_samples {
+                let h = (f32::from(pct.clamp(5, 100)) / 100.0) * 30.0;
+                let color = if pct <= 20 { pal.danger } else { pal.amber };
+                sparkline = sparkline.child(
+                    div()
+                        .flex_1()
+                        .h(px(h))
+                        .rounded_sm()
+                        .bg(color.opacity(0.85)),
+                );
+            }
+        }
+
+        let stats_line = match (stats.drain_pct_per_hour, stats.estimated_hours_left) {
+            (Some(rate), Some(eta)) => format!(
+                "{} samples · Drain {rate:.1}%/h · ETA ~{eta:.1}h",
+                stats.sample_count
+            ),
+            _ => format!("{} samples recorded", stats.sample_count),
+        };
+
+        let mut inspector_list = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(pal.card_sunken)
+            .border_1()
+            .border_color(pal.border);
+        if packets.is_empty() {
+            inspector_list = inspector_list.child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child("No GAIA frames captured yet."),
+            );
+        } else {
+            for pkt in packets {
+                let dir_color = match pkt.direction {
+                    crate::inspector::PacketDirection::Tx => pal.amber,
+                    crate::inspector::PacketDirection::Rx => pal.good,
+                    crate::inspector::PacketDirection::Blocked => pal.danger,
+                };
+                inspector_list = inspector_list.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_semibold()
+                                .text_color(dir_color)
+                                .child(pkt.direction.label()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(pal.fg)
+                                .child(format!("0x{:04X}", pkt.command)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(pal.muted)
+                                .child(pkt.note.unwrap_or(pkt.payload_hex)),
+                        ),
+                );
+            }
+        }
+
+        let diagnostics_card = self
+            .glass_card(pal)
+            .child(self.section_heading(
+                t(lang, "Diagnostics & Battery Health", "Tanılama & Pil Sağlığı"),
+                t(
+                    lang,
+                    "Read-only firmware check, battery history, and GAIA packet log",
+                    "Salt okunur firmware kontrolü, pil geçmişi ve GAIA paket kaydı",
+                ),
+                pal,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(pal.muted)
+                            .child(t(lang, "Firmware", "Firmware")),
+                    )
+                    .child(
+                        div()
+                            .font_medium()
+                            .text_color(if fw_is_update { pal.amber } else { pal.good })
+                            .child(fw_status.label()),
+                    ),
+            )
+            .child(sparkline)
+            .child(div().text_xs().text_color(pal.muted).child(stats_line))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(pal.fg)
+                            .child(t(lang, "GAIA Packet Inspector", "GAIA Paket İnceleyici")),
+                    )
+                    .child(
+                        div()
+                            .id("clear-gaia-log")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .hover(|s| s.text_color(pal.fg))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                crate::inspector::clear_packets();
+                                cx.notify();
+                            }))
+                            .child(t(lang, "Clear", "Temizle")),
+                    ),
+            )
+            .child(inspector_list);
 
         if content_w >= 680.0 {
             h_flex()
@@ -345,7 +681,14 @@ impl SennheiserApp {
                         .child(left_col)
                         .child(desktop_card),
                 )
-                .child(right_col)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_4()
+                        .child(right_col)
+                        .child(diagnostics_card),
+                )
                 .into_any_element()
         } else {
             v_flex()
@@ -354,6 +697,7 @@ impl SennheiserApp {
                 .child(left_col)
                 .child(right_col)
                 .child(desktop_card)
+                .child(diagnostics_card)
                 .into_any_element()
         }
     }
