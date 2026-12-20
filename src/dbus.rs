@@ -20,6 +20,8 @@ pub enum ExternalCommand {
     SetEqPreset(String),
     SetBassBoost(bool),
     SetSpatialAudio(bool),
+    SetDefaultOutput { sink_id: u32, sink_name: String },
+    ShowWindow,
     Refresh,
     Quit,
 }

@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
 
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
+use crate::dbus::ExternalCommand;
 use crate::device::HeadsetState;
 use crate::protocol::commands::BluetoothCodec;
 
@@ -71,6 +74,66 @@ pub fn send_notification(title: &str, body: &str, urgency: NotifyUrgency) {
         .arg(title)
         .arg(body)
         .spawn();
+}
+
+/// Shows an actionable desktop notification asking whether to switch the default audio output
+/// to the newly connected Sennheiser headset. If the user clicks the action button, sends
+/// `ExternalCommand::SetDefaultOutput` over `tx`.
+pub fn send_switch_output_notification(
+    title: String,
+    body: String,
+    switch_label: String,
+    open_label: String,
+    sink_id: u32,
+    sink_name: String,
+    tx: mpsc::Sender<ExternalCommand>,
+) {
+    let _ = thread::Builder::new()
+        .name("sennheiser-output-notify".into())
+        .spawn(move || {
+            let output = Command::new("notify-send")
+                .arg("--app-name=Sennheiser Control")
+                .arg("--icon=audio-headphones")
+                .arg("--hint=string:desktop-entry:sennheiser-control")
+                .arg("--urgency=normal")
+                .arg("--expire-time=20000")
+                .arg("--wait")
+                .arg(format!("--action=switch={switch_label}"))
+                .arg(format!("--action=open={open_label}"))
+                .arg(&title)
+                .arg(&body)
+                .output();
+
+            match output {
+                Ok(out) if out.status.success() => {
+                    if let Ok(action) = std::str::from_utf8(&out.stdout) {
+                        match action.trim() {
+                            "switch" => {
+                                let _ = tx.send(ExternalCommand::SetDefaultOutput {
+                                    sink_id,
+                                    sink_name,
+                                });
+                            }
+                            "open" => {
+                                let _ = tx.send(ExternalCommand::ShowWindow);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    tracing::warn!(
+                        "Output switch notification exited with {}: {}",
+                        out.status,
+                        stderr.trim()
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to spawn notify-send for output switch: {err}");
+                }
+            }
+        });
 }
 
 /// Tracks meaningful headset state transitions so notifications fire only once per event.

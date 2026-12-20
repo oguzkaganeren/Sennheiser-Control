@@ -5,6 +5,7 @@ mod equalizer;
 mod noise_control;
 mod overview;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,11 +20,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::dbus::{DbusHandle, ExternalCommand, SharedSnapshot, spawn_service};
-use crate::desktop::DesktopNotifier;
+use crate::desktop::{DesktopNotifier, send_switch_output_notification};
 use crate::device::{HeadsetClient, HeadsetState, NoiseMode};
 use crate::history::record_sample;
 use crate::i18n::{Language, nav_subtitle, nav_title, t};
-use crate::pipewire::{PipeWireAction, PipeWireAutomator, PipeWireSnapshot, query_pipewire_for_mac};
+use crate::pipewire::{
+    PipeWireAction, PipeWireAutomator, PipeWireSnapshot, query_pipewire_for_mac,
+    set_default_audio_sink,
+};
 use crate::protocol::commands::{AntiWindMode, AudioPromptMode, SoundMode};
 use crate::protocol::models::DeviceModel;
 use crate::protocol::presets::{
@@ -231,6 +235,14 @@ fn apply_kopuz_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     theme.colors.switch_thumb = pal.cta_bg;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutputSwitchPrompt {
+    device_name: String,
+    sink_id: u32,
+    sink_name: String,
+    current_default: String,
+}
+
 pub struct SennheiserApp {
     client: Arc<Mutex<Option<HeadsetClient>>>,
     state: HeadsetState,
@@ -256,6 +268,10 @@ pub struct SennheiserApp {
     autostart_enabled: bool,
     dbus_handle: Option<DbusHandle>,
     tray_handle: Option<TrayHandle>,
+    ext_tx: std::sync::mpsc::Sender<ExternalCommand>,
+    allow_quit: Arc<AtomicBool>,
+    output_switch_prompt: Option<OutputSwitchPrompt>,
+    prompted_output_sink: Option<String>,
     pipewire: PipeWireSnapshot,
     pw_automator: PipeWireAutomator,
     schedule_eval: ScheduleEvaluator,
@@ -335,9 +351,21 @@ impl SennheiserApp {
         let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalCommand>();
         let preset_names: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
         let initial_snapshot = SharedSnapshot::from_state(&state, None, preset_names.clone());
-        let initial_tray = TrayState::from_headset(&state, None, preset_names);
+        let initial_tray = TrayState::from_headset(&state, None, preset_names, None);
         let dbus_handle = spawn_service(initial_snapshot, ext_tx.clone());
-        let tray_handle = spawn_tray(initial_tray, ext_tx);
+        let tray_handle = spawn_tray(initial_tray, ext_tx.clone());
+        let allow_quit = Arc::new(AtomicBool::new(false));
+        let allow_quit_close = Arc::clone(&allow_quit);
+
+        // Keep running in the system tray when the window close button is clicked.
+        window.on_window_should_close(cx, move |window, _cx| {
+            if allow_quit_close.load(Ordering::SeqCst) {
+                true
+            } else {
+                window.minimize_window();
+                false
+            }
+        });
 
         let mut app = Self {
             client,
@@ -368,6 +396,10 @@ impl SennheiserApp {
             autostart_enabled,
             dbus_handle,
             tray_handle,
+            ext_tx,
+            allow_quit,
+            output_switch_prompt: None,
+            prompted_output_sink: None,
             pipewire: PipeWireSnapshot::default(),
             pw_automator: PipeWireAutomator::default(),
             schedule_eval: ScheduleEvaluator::default(),
@@ -528,6 +560,7 @@ impl SennheiserApp {
                         this.settings.auto_app_profiles,
                         &this.settings.app_profiles,
                     );
+                    this.evaluate_output_switch_prompt(&snap);
                     this.pipewire = snap;
                     if !actions.is_empty() && this.state.connected {
                         for action in actions {
@@ -667,7 +700,15 @@ impl SennheiserApp {
             dbus.update(&self.state, matched, preset_names.clone());
         }
         if let Some(ref tray) = self.tray_handle {
-            tray.update(TrayState::from_headset(&self.state, matched, preset_names));
+            let output_switch_target = self.output_switch_prompt.as_ref().map(|p| {
+                (p.sink_id, p.sink_name.clone(), p.device_name.clone())
+            });
+            tray.update(TrayState::from_headset(
+                &self.state,
+                matched,
+                preset_names,
+                output_switch_target,
+            ));
         }
     }
 
@@ -716,9 +757,269 @@ impl SennheiserApp {
                     );
                 }
             }
+            ExternalCommand::SetDefaultOutput { sink_id, sink_name } => {
+                self.switch_default_output(sink_id, sink_name, cx);
+            }
+            ExternalCommand::ShowWindow => {
+                window.activate_window();
+            }
             ExternalCommand::Refresh => self.refresh_state(window, cx),
-            ExternalCommand::Quit => cx.quit(),
+            ExternalCommand::Quit => {
+                self.allow_quit.store(true, Ordering::SeqCst);
+                cx.quit();
+            }
         }
+    }
+
+    fn connected_mac(&self) -> Option<String> {
+        if let Some(mac) = self.settings.preferred_mac.as_deref()
+            && self
+                .discovered
+                .iter()
+                .any(|d| d.connected && d.mac.eq_ignore_ascii_case(mac))
+        {
+            return Some(mac.to_ascii_uppercase());
+        }
+        self.discovered
+            .iter()
+            .find(|d| d.connected && d.is_likely_sennheiser)
+            .map(|d| d.mac.to_ascii_uppercase())
+            .or_else(|| self.settings.preferred_mac.as_ref().map(|m| m.to_ascii_uppercase()))
+    }
+
+    fn evaluate_output_switch_prompt(&mut self, snap: &PipeWireSnapshot) {
+        if !snap.available {
+            return;
+        }
+        let target_mac = self.connected_mac();
+        let Some(sink) = snap.find_sennheiser_sink(target_mac.as_deref()) else {
+            let changed = self.output_switch_prompt.take().is_some();
+            self.prompted_output_sink = None;
+            if changed {
+                self.sync_external_surfaces();
+            }
+            return;
+        };
+
+        let is_default = snap
+            .default_sink_name
+            .as_deref()
+            .is_some_and(|d| d == sink.name);
+        if is_default {
+            let changed = self.output_switch_prompt.take().is_some();
+            self.prompted_output_sink = Some(sink.name.clone());
+            if changed {
+                self.sync_external_surfaces();
+            }
+            return;
+        }
+
+        if self.prompted_output_sink.as_deref() == Some(sink.name.as_str()) {
+            return;
+        }
+
+        let device_name = if self.state.connected && !self.state.simulated {
+            self.state.model.display_name().to_string()
+        } else {
+            sink.description.clone()
+        };
+        let current_default = snap
+            .default_sink_description()
+            .unwrap_or("—")
+            .to_string();
+        let sink_id = sink.id;
+        let sink_name = sink.name.clone();
+        let prompt = OutputSwitchPrompt {
+            device_name: device_name.clone(),
+            sink_id,
+            sink_name: sink_name.clone(),
+            current_default: current_default.clone(),
+        };
+
+        let (title, body, switch_label, open_label) = match self.settings.language {
+            Language::En => (
+                format!("{device_name} is not default output"),
+                format!(
+                    "Current output: {current_default}. Switch default audio output to {device_name}?"
+                ),
+                "Set as Default".to_string(),
+                "Open App".to_string(),
+            ),
+            Language::Tr => (
+                format!("{device_name} varsayılan ses çıkışı değil"),
+                format!(
+                    "Mevcut çıkış: {current_default}. Varsayılan ses çıkışını {device_name} olarak değiştirmek ister misiniz?"
+                ),
+                "Varsayılan Yap".to_string(),
+                "Uygulamayı Aç".to_string(),
+            ),
+        };
+
+        self.prompted_output_sink = Some(sink_name.clone());
+        self.output_switch_prompt = Some(prompt);
+        self.sync_external_surfaces();
+
+        send_switch_output_notification(
+            title,
+            body,
+            switch_label,
+            open_label,
+            sink_id,
+            sink_name,
+            self.ext_tx.clone(),
+        );
+    }
+
+    fn maybe_prompt_default_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target_mac = self.connected_mac();
+        cx.spawn_in(window, async move |this, cx| {
+            let mac_q = target_mac.clone();
+            let snap = cx
+                .background_executor()
+                .spawn(async move { query_pipewire_for_mac(mac_q.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.evaluate_output_switch_prompt(&snap);
+                this.pipewire = snap;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn switch_default_output(
+        &mut self,
+        sink_id: u32,
+        sink_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.settings.language;
+        let device_name = self
+            .output_switch_prompt
+            .as_ref()
+            .map(|p| p.device_name.clone())
+            .unwrap_or_else(|| self.state.model.display_name().to_string());
+        self.output_switch_prompt = None;
+        self.sync_external_surfaces();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { set_default_audio_sink(sink_id, &sink_name) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.status_message = match lang {
+                            Language::En => {
+                                format!("Default audio output switched to {device_name}")
+                            }
+                            Language::Tr => {
+                                format!("Varsayılan ses çıkışı {device_name} olarak değiştirildi")
+                            }
+                        };
+                        this.is_error_status = false;
+                    }
+                    Err(err) => {
+                        this.status_message = match lang {
+                            Language::En => format!("Failed to switch audio output: {err}"),
+                            Language::Tr => format!("Ses çıkışı değiştirilemedi: {err}"),
+                        };
+                        this.is_error_status = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_output_switch_popup(
+        &self,
+        prompt: &OutputSwitchPrompt,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.settings.language;
+        let title = match lang {
+            Language::En => format!("Switch audio output to {}?", prompt.device_name),
+            Language::Tr => format!("Ses çıkışı {} olarak değiştirilsin mi?", prompt.device_name),
+        };
+        let subtitle = match lang {
+            Language::En => format!(
+                "Current default output is {}. Click below to route audio to your headset.",
+                prompt.current_default
+            ),
+            Language::Tr => format!(
+                "Mevcut varsayılan çıkış: {}. Sesi kulaklığınıza yönlendirmek için aşağıya tıklayın.",
+                prompt.current_default
+            ),
+        };
+        let switch_label = t(lang, "Set as Default", "Varsayılan Yap");
+        let dismiss_label = t(lang, "Not Now", "Şimdi Değil");
+        let sink_id = prompt.sink_id;
+        let sink_name = prompt.sink_name.clone();
+
+        div()
+            .mx_6()
+            .mb_3()
+            .p_3p5()
+            .rounded_xl()
+            .border_1()
+            .border_color(pal.amber.opacity(0.45))
+            .bg(pal.card_elevated)
+            .shadow_md()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(pal.fg)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("dismiss-output-prompt")
+                                    .label(dismiss_label)
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.output_switch_prompt = None;
+                                        this.sync_external_surfaces();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("switch-output-prompt")
+                                    .label(switch_label)
+                                    .small()
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_default_output(sink_id, sink_name.clone(), cx);
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn apply_new_state(&mut self, state: HeadsetState, window: &mut Window, cx: &mut Context<Self>) {
@@ -742,6 +1043,12 @@ impl SennheiserApp {
         }
         self.sync_sliders_from_state(window, cx);
         self.sync_external_surfaces();
+        if self.state.connected && !self.state.simulated {
+            self.maybe_prompt_default_output(window, cx);
+        } else if !self.state.connected {
+            self.output_switch_prompt = None;
+            self.prompted_output_sink = None;
+        }
     }
 
     fn initial_connection(
@@ -2234,6 +2541,14 @@ impl Render for SennheiserApp {
                                                             .child(self.nav.subtitle_localized(self.settings.language)),
                                                     ),
                                             ),
+                                    )
+                                    .when_some(
+                                        self.output_switch_prompt.clone(),
+                                        |this, prompt| {
+                                            this.child(
+                                                self.render_output_switch_popup(&prompt, pal, cx),
+                                            )
+                                        },
                                     )
                                     .child(
                                         div()

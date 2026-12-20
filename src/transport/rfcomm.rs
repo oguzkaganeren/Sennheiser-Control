@@ -173,7 +173,7 @@ fn discover_via_bluetoothctl() -> Vec<DiscoveredDevice> {
     devices
 }
 
-fn is_sennheiser_name(name: &str) -> bool {
+pub(crate) fn is_sennheiser_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.contains("MOMENTUM")
         || upper.contains("SENNHEISER")

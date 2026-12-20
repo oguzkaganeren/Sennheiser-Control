@@ -19,6 +19,8 @@ pub struct TrayState {
     pub immersive_audio: bool,
     pub connected: bool,
     pub simulated: bool,
+    /// Pending output switch suggestion: `(sink_id, sink_name, device_name)`.
+    pub output_switch_target: Option<(u32, String, String)>,
 }
 
 impl Default for TrayState {
@@ -36,12 +38,18 @@ impl Default for TrayState {
             immersive_audio: false,
             connected: false,
             simulated: false,
+            output_switch_target: None,
         }
     }
 }
 
 impl TrayState {
-    pub fn from_headset(state: &HeadsetState, matched_preset: Option<&str>, presets: Vec<String>) -> Self {
+    pub fn from_headset(
+        state: &HeadsetState,
+        matched_preset: Option<&str>,
+        presets: Vec<String>,
+        output_switch_target: Option<(u32, String, String)>,
+    ) -> Self {
         Self {
             model: state.model.display_name().to_string(),
             battery: state.battery,
@@ -55,6 +63,7 @@ impl TrayState {
             immersive_audio: state.immersive_audio,
             connected: state.connected,
             simulated: state.simulated,
+            output_switch_target,
         }
     }
 }
@@ -105,6 +114,10 @@ impl ksni::Tray for SennheiserTray {
             Some(pct) => format!("{} ({pct}%)", self.state.model),
             None => self.state.model.clone(),
         }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.tx.send(ExternalCommand::ShowWindow);
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -183,6 +196,29 @@ impl ksni::Tray for SennheiserTray {
                 ..Default::default()
             }
             .into(),
+        ];
+
+        if let Some((sink_id, sink_name, device_name)) = &self.state.output_switch_target {
+            let sink_id = *sink_id;
+            let sink_name = sink_name.clone();
+            items.push(
+                StandardItem {
+                    label: format!("Set as Default Output ({device_name})"),
+                    icon_name: "audio-headphones".into(),
+                    activate: Box::new(move |this: &mut Self| {
+                        this.state.output_switch_target = None;
+                        let _ = this.tx.send(ExternalCommand::SetDefaultOutput {
+                            sink_id,
+                            sink_name: sink_name.clone(),
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        items.extend([
             MenuItem::Separator,
             SubMenu {
                 label: format!("Noise Control ({})", self.state.noise_mode.label()),
@@ -236,7 +272,7 @@ impl ksni::Tray for SennheiserTray {
                 ..Default::default()
             }
             .into(),
-        ];
+        ]);
 
         if self.state.spatial_audio_supported {
             items.push(
@@ -255,6 +291,17 @@ impl ksni::Tray for SennheiserTray {
         }
 
         items.push(MenuItem::Separator);
+        items.push(
+            StandardItem {
+                label: "Show Window".into(),
+                icon_name: "window-restore".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(ExternalCommand::ShowWindow);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.push(
             StandardItem {
                 label: "Refresh".into(),

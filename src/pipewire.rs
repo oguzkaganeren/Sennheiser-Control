@@ -35,16 +35,73 @@ pub fn default_app_profiles() -> Vec<AppProfileRule> {
     ]
 }
 
+/// Metadata for an audio output sink exposed by PipeWire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSinkInfo {
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    pub mac: Option<String>,
+}
+
 /// Snapshot of relevant live PipeWire audio graph state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipeWireSnapshot {
     pub active_playback_apps: Vec<String>,
     pub mic_active: bool,
     pub bluez_codec: Option<String>,
+    pub default_sink_name: Option<String>,
+    pub sinks: Vec<AudioSinkInfo>,
     pub available: bool,
 }
 
 impl PipeWireSnapshot {
+    /// Finds the Audio/Sink node corresponding to a Bluetooth MAC address, if present.
+    pub fn find_sink_for_mac(&self, mac: &str) -> Option<&AudioSinkInfo> {
+        let mac_norm = mac.trim().to_ascii_uppercase();
+        if mac_norm.is_empty() {
+            return None;
+        }
+        let mac_underscore = mac_norm.replace(':', "_");
+        self.sinks.iter().find(|sink| {
+            sink.mac.as_deref() == Some(mac_norm.as_str())
+                || sink.name.to_ascii_uppercase().contains(&mac_underscore)
+        })
+    }
+
+    /// Finds the connected Sennheiser Bluetooth sink either by MAC address or by
+    /// matching known Sennheiser model names on `bluez_output.*` sinks.
+    pub fn find_sennheiser_sink(&self, target_mac: Option<&str>) -> Option<&AudioSinkInfo> {
+        if let Some(mac) = target_mac
+            && let Some(sink) = self.find_sink_for_mac(mac)
+        {
+            return Some(sink);
+        }
+        self.sinks.iter().find(|sink| {
+            let is_bt = sink.mac.is_some()
+                || sink.name.to_ascii_lowercase().starts_with("bluez_output.");
+            is_bt && crate::transport::rfcomm::is_sennheiser_name(&sink.description)
+        })
+    }
+
+    /// Returns `Some(true)` if the MAC's sink is the current default output,
+    /// `Some(false)` if another sink is default, or `None` if not yet resolvable.
+    pub fn is_mac_default_sink(&self, mac: &str) -> Option<bool> {
+        let sink = self.find_sink_for_mac(mac)?;
+        let default = self.default_sink_name.as_deref()?;
+        Some(sink.name == default)
+    }
+
+    /// Human-readable description of the current default audio sink, if known.
+    pub fn default_sink_description(&self) -> Option<&str> {
+        let default = self.default_sink_name.as_deref()?;
+        self.sinks
+            .iter()
+            .find(|s| s.name == default)
+            .map(|s| s.description.as_str())
+            .or(Some(default))
+    }
+
     /// Returns a compact human-readable codec name (e.g. `aptx_adaptive` → `aptX Adaptive`).
     pub fn formatted_codec(&self) -> Option<String> {
         let raw = self.bluez_codec.as_deref()?;
@@ -76,7 +133,49 @@ pub fn query_pipewire_for_mac(target_mac: Option<&str>) -> PipeWireSnapshot {
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
         return PipeWireSnapshot::default();
     };
-    parse_pw_dump_for_mac(text, target_mac)
+    let mut snap = parse_pw_dump_for_mac(text, target_mac);
+    if snap.available && snap.default_sink_name.is_none() {
+        snap.default_sink_name = query_default_sink_pactl();
+    }
+    snap
+}
+
+fn query_default_sink_pactl() -> Option<String> {
+    let output = Command::new("pactl").arg("get-default-sink").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Switches the system default audio output sink using `wpctl` with `pactl` fallback.
+pub fn set_default_audio_sink(sink_id: u32, sink_name: &str) -> Result<(), String> {
+    if sink_id > 0
+        && let Ok(status) = Command::new("wpctl")
+            .args(["set-default", &sink_id.to_string()])
+            .status()
+        && status.success()
+    {
+        return Ok(());
+    }
+
+    if !sink_name.is_empty() {
+        let status = Command::new("pactl")
+            .args(["set-default-sink", sink_name])
+            .status()
+            .map_err(|e| format!("Failed to run pactl: {e}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        return Err(format!("pactl set-default-sink exited with {status}"));
+    }
+
+    Err("Could not switch default audio output sink".into())
 }
 
 /// Parses `pw-dump` JSON output into active playback apps, mic activity, and BlueZ codec.
@@ -100,9 +199,29 @@ pub fn parse_pw_dump_for_mac(json: &str, target_mac: Option<&str>) -> PipeWireSn
 
     for item in items {
         let obj_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if obj_type == "PipeWire:Interface:Metadata" {
+            let meta_name = item
+                .get("props")
+                .and_then(|p| p.get("metadata.name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if meta_name == "default"
+                && let Some(entries) = item.get("metadata").and_then(Value::as_array)
+            {
+                for entry in entries {
+                    if entry.get("key").and_then(Value::as_str) == Some("default.audio.sink")
+                        && let Some(name) = extract_default_sink_name(entry.get("value"))
+                    {
+                        snap.default_sink_name = Some(name);
+                    }
+                }
+            }
+            continue;
+        }
         if obj_type != "PipeWire:Interface:Node" {
             continue;
         }
+        let node_id = item.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
         let Some(info) = item.get("info") else {
             continue;
         };
@@ -115,21 +234,38 @@ pub fn parse_pw_dump_for_mac(json: &str, target_mac: Option<&str>) -> PipeWireSn
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        // Capture active Bluetooth sink codec, preferring the connected headset MAC if known.
-        if media_class == "Audio/Sink"
-            && let Some(codec) = props.get("api.bluez5.codec").and_then(Value::as_str)
-            && !codec.is_empty()
-        {
+        if media_class == "Audio/Sink" {
             let sink_mac = props
                 .get("api.bluez5.address")
                 .and_then(Value::as_str)
                 .map(|m| m.trim().to_ascii_uppercase());
-            let is_target = target_mac_norm.is_some() && sink_mac == target_mac_norm;
-            if is_target {
-                snap.bluez_codec = Some(codec.to_string());
-                matched_target_sink = true;
-            } else if !matched_target_sink && (state == "running" || snap.bluez_codec.is_none()) {
-                snap.bluez_codec = Some(codec.to_string());
+            if let Some(node_name) = props.get("node.name").and_then(Value::as_str) {
+                let description = props
+                    .get("node.description")
+                    .or_else(|| props.get("node.nick"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(node_name)
+                    .to_string();
+                snap.sinks.push(AudioSinkInfo {
+                    id: node_id,
+                    name: node_name.to_string(),
+                    description,
+                    mac: sink_mac.clone(),
+                });
+            }
+
+            // Capture active Bluetooth sink codec, preferring the connected headset MAC if known.
+            if let Some(codec) = props.get("api.bluez5.codec").and_then(Value::as_str)
+                && !codec.is_empty()
+            {
+                let is_target = target_mac_norm.is_some() && sink_mac == target_mac_norm;
+                if is_target {
+                    snap.bluez_codec = Some(codec.to_string());
+                    matched_target_sink = true;
+                } else if !matched_target_sink && (state == "running" || snap.bluez_codec.is_none())
+                {
+                    snap.bluez_codec = Some(codec.to_string());
+                }
             }
         }
 
@@ -159,6 +295,20 @@ pub fn parse_pw_dump_for_mac(json: &str, target_mac: Option<&str>) -> PipeWireSn
     }
 
     snap
+}
+
+fn extract_default_sink_name(value: Option<&Value>) -> Option<String> {
+    let val = value?;
+    if let Some(name) = val.get("name").and_then(Value::as_str) {
+        return Some(name.to_string());
+    }
+    if let Some(raw) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Some(name) = parsed.get("name").and_then(Value::as_str)
+    {
+        return Some(name.to_string());
+    }
+    None
 }
 
 /// Automation actions emitted on PipeWire state transitions (fired once per transition).
@@ -371,7 +521,7 @@ mod tests {
             available: true,
             mic_active: true,
             active_playback_apps: vec!["Zoom".into()],
-            bluez_codec: None,
+            ..Default::default()
         };
         let actions = auto.evaluate(&call_snap, NoiseMode::AdaptiveAnc, true, true, &rules);
         assert_eq!(
@@ -393,7 +543,7 @@ mod tests {
             available: true,
             mic_active: false,
             active_playback_apps: vec![],
-            bluez_codec: None,
+            ..Default::default()
         };
         let restore = auto.evaluate(&idle_snap, NoiseMode::Transparency, true, true, &rules);
         assert_eq!(
@@ -413,7 +563,7 @@ mod tests {
             available: true,
             mic_active: false,
             active_playback_apps: vec!["Spotify".into()],
-            bluez_codec: None,
+            ..Default::default()
         };
         let first = auto.evaluate(&snap, NoiseMode::AdaptiveAnc, false, true, &rules);
         assert_eq!(
@@ -506,5 +656,60 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn detects_default_audio_sink_and_matches_bluetooth_mac() {
+        let json = r#"[
+          {
+            "type": "PipeWire:Interface:Metadata",
+            "props": { "metadata.name": "default" },
+            "metadata": [
+              {
+                "key": "default.audio.sink",
+                "value": { "name": "alsa_output.pci-0000_00_1f.3.analog-stereo" }
+              }
+            ]
+          },
+          {
+            "id": 42,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Audio/Sink",
+                "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+                "node.description": "Built-in Audio"
+              }
+            }
+          },
+          {
+            "id": 77,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "suspended",
+              "props": {
+                "media.class": "Audio/Sink",
+                "node.name": "bluez_output.AA_BB_CC_DD_EE_FF.1",
+                "node.description": "MOMENTUM 4",
+                "api.bluez5.address": "AA:BB:CC:DD:EE:FF",
+                "api.bluez5.codec": "aptx_adaptive"
+              }
+            }
+          }
+        ]"#;
+
+        let snap = parse_pw_dump_for_mac(json, Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(
+            snap.default_sink_name.as_deref(),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo")
+        );
+        assert_eq!(snap.default_sink_description(), Some("Built-in Audio"));
+        assert_eq!(snap.is_mac_default_sink("aa:bb:cc:dd:ee:ff"), Some(false));
+        let bt_sink = snap.find_sink_for_mac("aa:bb:cc:dd:ee:ff").unwrap();
+        assert_eq!(bt_sink.id, 77);
+        assert_eq!(bt_sink.name, "bluez_output.AA_BB_CC_DD_EE_FF.1");
+        assert_eq!(snap.find_sennheiser_sink(None).map(|s| s.id), Some(77));
+        assert_eq!(snap.is_mac_default_sink("11:22:33:44:55:66"), None);
     }
 }
