@@ -84,14 +84,6 @@ impl PipeWireSnapshot {
         })
     }
 
-    /// Returns `Some(true)` if the MAC's sink is the current default output,
-    /// `Some(false)` if another sink is default, or `None` if not yet resolvable.
-    pub fn is_mac_default_sink(&self, mac: &str) -> Option<bool> {
-        let sink = self.find_sink_for_mac(mac)?;
-        let default = self.default_sink_name.as_deref()?;
-        Some(sink.name == default)
-    }
-
     /// Human-readable description of the current default audio sink, if known.
     pub fn default_sink_description(&self) -> Option<&str> {
         let default = self.default_sink_name.as_deref()?;
@@ -705,11 +697,10 @@ mod tests {
             Some("alsa_output.pci-0000_00_1f.3.analog-stereo")
         );
         assert_eq!(snap.default_sink_description(), Some("Built-in Audio"));
-        assert_eq!(snap.is_mac_default_sink("aa:bb:cc:dd:ee:ff"), Some(false));
         let bt_sink = snap.find_sink_for_mac("aa:bb:cc:dd:ee:ff").unwrap();
         assert_eq!(bt_sink.id, 77);
         assert_eq!(bt_sink.name, "bluez_output.AA_BB_CC_DD_EE_FF.1");
         assert_eq!(snap.find_sennheiser_sink(None).map(|s| s.id), Some(77));
-        assert_eq!(snap.is_mac_default_sink("11:22:33:44:55:66"), None);
+        assert!(snap.find_sink_for_mac("11:22:33:44:55:66").is_none());
     }
 }
