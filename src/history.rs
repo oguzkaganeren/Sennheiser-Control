@@ -63,7 +63,8 @@ pub fn export_csv(samples: &[BatterySample]) -> String {
     let mut out = String::from("timestamp_secs,model,battery,charging\n");
     for s in samples {
         let model = s.model.replace('"', "\"\"");
-        if model.contains(',') || model.contains('"') || model.contains('\n') {
+        if model.contains(',') || model.contains('"') || model.contains('\n') || model.contains('\r')
+        {
             out.push_str(&format!(
                 "{},\"{}\",{},{}\n",
                 s.timestamp_secs, model, s.battery, s.charging
@@ -80,6 +81,7 @@ pub fn export_csv(samples: &[BatterySample]) -> String {
 
 /// Records a battery sample only when battery or charging state changed compared to the last entry.
 pub fn record_sample(model: &str, battery: u8, charging: bool) {
+    let battery = battery.min(100);
     let mut history = load_history();
     if let Some(last) = history.last()
         && last.model == model
@@ -207,5 +209,39 @@ mod tests {
         assert_eq!(lines[0], "timestamp_secs,model,battery,charging");
         assert_eq!(lines[1], "100,MOMENTUM 5,90,false");
         assert_eq!(lines[2], "200,\"Sennheiser, \"\"Pro\"\"\",85,true");
+
+        let cr_csv = export_csv(&[BatterySample {
+            timestamp_secs: 300,
+            model: "M5\rRev2".into(),
+            battery: 70,
+            charging: false,
+        }]);
+        assert!(cr_csv.contains("300,\"M5\rRev2\",70,false\n"));
+    }
+
+    #[test]
+    fn compute_stats_handles_empty_and_charging_samples() {
+        let empty = compute_stats(&[]);
+        assert_eq!(empty.sample_count, 0);
+        assert_eq!(empty.latest_battery, None);
+        assert_eq!(empty.drain_pct_per_hour, None);
+
+        let charging = compute_stats(&[
+            BatterySample {
+                timestamp_secs: 0,
+                model: "MOMENTUM 5".into(),
+                battery: 50,
+                charging: true,
+            },
+            BatterySample {
+                timestamp_secs: 1800,
+                model: "MOMENTUM 5".into(),
+                battery: 75,
+                charging: true,
+            },
+        ]);
+        assert_eq!(charging.latest_battery, Some(75));
+        assert_eq!(charging.drain_pct_per_hour, None);
+        assert_eq!(charging.estimated_hours_left, None);
     }
 }
