@@ -66,10 +66,21 @@ pub fn current_local_day_hm() -> (u8, u8, u8) {
 }
 
 pub fn rule_matches_schedule(rule: &ScheduleRule, weekday: u8, hour: u8, minute: u8) -> bool {
-    if !rule.days.is_empty() && !rule.days.contains(&weekday) {
+    if !rule_matches_time(rule, hour, minute) {
         return false;
     }
-    rule_matches_time(rule, hour, minute)
+    if rule.days.is_empty() {
+        return true;
+    }
+    let cur = u16::from(hour) * 60 + u16::from(minute);
+    let start = u16::from(rule.start_hour.min(23)) * 60 + u16::from(rule.start_minute.min(59));
+    let end = u16::from(rule.end_hour.min(23)) * 60 + u16::from(rule.end_minute.min(59));
+    let effective_day = if start > end && cur < end {
+        (weekday + 6) % 7
+    } else {
+        weekday
+    };
+    rule.days.contains(&effective_day)
 }
 
 pub fn rule_matches_time(rule: &ScheduleRule, hour: u8, minute: u8) -> bool {
@@ -208,6 +219,29 @@ mod tests {
                 rule_name: "Weekday Focus".into(),
             })
         );
+    }
+
+    #[test]
+    fn overnight_weekday_rule_uses_previous_day_after_midnight() {
+        // Mon-Fri (1..=5) overnight 22:00 -> 07:00
+        let rule = ScheduleRule {
+            name: "Weeknight".into(),
+            start_hour: 22,
+            start_minute: 0,
+            end_hour: 7,
+            end_minute: 0,
+            noise_mode: "off".into(),
+            days: vec![1, 2, 3, 4, 5],
+            eq_preset: None,
+        };
+        // Friday 23:00 -> matches (Friday is in days)
+        assert!(rule_matches_schedule(&rule, 5, 23, 0));
+        // Saturday 02:00 -> still Friday's overnight window -> matches
+        assert!(rule_matches_schedule(&rule, 6, 2, 0));
+        // Monday 02:00 -> Sunday's overnight window (Sunday=0 not in days) -> does NOT match
+        assert!(!rule_matches_schedule(&rule, 1, 2, 0));
+        // Tuesday 02:00 -> Monday's overnight window -> matches
+        assert!(rule_matches_schedule(&rule, 2, 2, 0));
     }
 
     #[test]
