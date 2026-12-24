@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,8 @@ use crate::transport::TransportError;
 const APP_DIR: &str = "sennheiser-control";
 const SETTINGS_FILE: &str = "settings.json";
 const AUTOSTART_FILE: &str = "sennheiser-control.desktop";
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Per-headset remembered preferences keyed by uppercase Bluetooth MAC address.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,14 +95,22 @@ pub fn write_file_atomic(path: &std::path::Path, contents: &str) -> std::io::Res
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|n| format!(".{n}.tmp.{}", std::process::id()))
-        .unwrap_or_else(|| format!(".tmp.{}", std::process::id()));
+        .map(|n| format!(".{n}.tmp.{}.{seq}", std::process::id()))
+        .unwrap_or_else(|| format!(".tmp.{}.{seq}", std::process::id()));
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, contents)?;
-    std::fs::rename(&tmp_path, path)
+    if let Err(err) = std::fs::write(&tmp_path, contents) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn load_settings() -> AppSettings {
@@ -135,6 +146,51 @@ pub fn is_autostart_enabled() -> bool {
     autostart_path().is_some_and(|p| p.exists())
 }
 
+fn escape_desktop_exec_arg(arg: &str) -> String {
+    let cleaned: String = arg.chars().filter(|&c| c != '\n' && c != '\r').collect();
+    let needs_quotes = cleaned.is_empty()
+        || cleaned.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#'
+                        | '(' | ')' | '`'
+                )
+        });
+    if !needs_quotes {
+        return cleaned.replace('%', "%%");
+    }
+    let mut out = String::with_capacity(cleaned.len() + 2);
+    out.push('"');
+    for ch in cleaned.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_autostart_entry(exec: &str) -> String {
+    let escaped = escape_desktop_exec_arg(exec);
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=Sennheiser Control\n\
+Comment=Linux desktop controller for Sennheiser Bluetooth headphones\n\
+Exec={escaped}\n\
+Icon=sennheiser-control\n\
+Terminal=false\n\
+Categories=AudioVideo;Audio;Settings;\n\
+X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
 pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
     let Some(path) = autostart_path() else {
         return Ok(());
@@ -145,25 +201,12 @@ pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let exec = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "sennheiser-control".to_string());
-    let desktop_entry = format!(
-        "[Desktop Entry]\n\
-Type=Application\n\
-Name=Sennheiser Control\n\
-Comment=Linux desktop controller for Sennheiser Bluetooth headphones\n\
-Exec={exec}\n\
-Icon=sennheiser-control\n\
-Terminal=false\n\
-Categories=AudioVideo;Audio;Settings;\n\
-X-GNOME-Autostart-enabled=true\n"
-    );
-    std::fs::write(path, desktop_entry)
+    let desktop_entry = format_autostart_entry(&exec);
+    write_file_atomic(&path, &desktop_entry)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,5 +488,30 @@ mod tests {
                 .as_deref(),
             Some("Adaptive ANC")
         );
+    }
+
+    #[test]
+    fn autostart_entry_escapes_spaces_percent_and_newlines() {
+        let entry = format_autostart_entry("/opt/My 100% Apps/sennheiser-control\nExec=bad");
+        assert!(entry.contains("Exec=\"/opt/My 100%% Apps/sennheiser-controlExec=bad\""));
+        assert!(!entry.contains("\nExec=bad"));
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sennheiser-atomic-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("settings.json");
+
+        write_file_atomic(&target, "v1").unwrap();
+        write_file_atomic(&target, "v2").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+
+        let count = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
