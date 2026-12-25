@@ -21,6 +21,7 @@ use crate::transport::simulator::SimulatedTransport;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
+    Version,
     Status {
         json: bool,
         waybar: bool,
@@ -204,10 +205,12 @@ COMMANDS:
   backup import <file>                    Restore settings, presets & device state
   autostart <on|off|status>               Manage XDG desktop autostart entry
   completions <bash|zsh|fish>             Print shell completion script
+  version                                 Print version
   help                                    Show this help message
 
 OPTIONS:
   --simulate <m5|mtw5|m4|accentum>        Run against a simulated headset
+  -V, --version                           Print version
   -h, --help                              Show this help message"
     );
 }
@@ -266,6 +269,12 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                     simulate: None,
                 }));
             }
+            "-V" | "--version" => {
+                return Ok(Some(CliOptions {
+                    command: CliCommand::Version,
+                    simulate: None,
+                }));
+            }
             "--json" => json = true,
             "--csv" => csv = true,
             "--waybar" => waybar = true,
@@ -316,6 +325,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
 
     let command = match positional[0].to_ascii_lowercase().as_str() {
         "help" => CliCommand::Help,
+        "version" => CliCommand::Version,
         "status" => {
             if positional.len() > 1 {
                 return Err(format!("unexpected argument '{}'", positional[1]));
@@ -571,6 +581,10 @@ complete -c sennheiser-control -n '__fish_seen_subcommand_from completions' -a '
 pub fn run(opts: CliOptions) -> Result<(), String> {
     if matches!(opts.command, CliCommand::Help) {
         print_help();
+        return Ok(());
+    }
+    if matches!(opts.command, CliCommand::Version) {
+        println!("sennheiser-control {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if let CliCommand::Completions { shell } = opts.command {
@@ -987,6 +1001,7 @@ Shortcut: Meta+Shift+N"
             println!("Spatial Audio -> {}", if enabled { "On" } else { "Off" });
         }
         CliCommand::Help
+        | CliCommand::Version
         | CliCommand::Status { .. }
         | CliCommand::EqList
         | CliCommand::EqExport { .. }
@@ -1103,6 +1118,14 @@ mod tests {
 
         let spatial = parse_args(&args(&["spatial", "off"])).unwrap().unwrap();
         assert_eq!(spatial.command, CliCommand::Spatial { enabled: false });
+    }
+
+    #[test]
+    fn parses_version_flags() {
+        for flag in ["-V", "--version", "version"] {
+            let parsed = parse_args(&args(&[flag])).unwrap().unwrap();
+            assert_eq!(parsed.command, CliCommand::Version);
+        }
     }
 
     #[test]
