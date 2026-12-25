@@ -117,15 +117,18 @@ impl ScheduleEvaluator {
             self.last_rule_name = None;
             return None;
         }
-        let matched = rules
-            .iter()
-            .find(|r| rule_matches_schedule(r, weekday, hour, minute));
+        let matched = rules.iter().find_map(|r| {
+            if !rule_matches_schedule(r, weekday, hour, minute) {
+                return None;
+            }
+            let mode = parse_noise_mode_str(&r.noise_mode)?;
+            Some((r, mode))
+        });
         match matched {
-            Some(rule) => {
+            Some((rule, mode)) => {
                 if self.last_rule_name.as_deref() == Some(rule.name.as_str()) {
                     return None;
                 }
-                let mode = parse_noise_mode_str(&rule.noise_mode)?;
                 self.last_rule_name = Some(rule.name.clone());
                 let eq_preset = rule
                     .eq_preset
@@ -242,6 +245,41 @@ mod tests {
         assert!(!rule_matches_schedule(&rule, 1, 2, 0));
         // Tuesday 02:00 -> Monday's overnight window -> matches
         assert!(rule_matches_schedule(&rule, 2, 2, 0));
+    }
+
+    #[test]
+    fn skips_invalid_noise_mode_rule_and_matches_next_valid_rule() {
+        let rules = vec![
+            ScheduleRule {
+                name: "Broken".into(),
+                start_hour: 9,
+                start_minute: 0,
+                end_hour: 17,
+                end_minute: 0,
+                noise_mode: "typo-mode".into(),
+                days: Vec::new(),
+                eq_preset: None,
+            },
+            ScheduleRule {
+                name: "Fallback".into(),
+                start_hour: 9,
+                start_minute: 0,
+                end_hour: 17,
+                end_minute: 0,
+                noise_mode: "transparency".into(),
+                days: Vec::new(),
+                eq_preset: None,
+            },
+        ];
+        let mut eval = ScheduleEvaluator::default();
+        assert_eq!(
+            eval.evaluate_at(true, &rules, 1, 10, 0),
+            Some(ScheduleMatch {
+                noise_mode: NoiseMode::Transparency,
+                eq_preset: None,
+                rule_name: "Fallback".into(),
+            })
+        );
     }
 
     #[test]
