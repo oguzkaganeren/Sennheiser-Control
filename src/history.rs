@@ -116,9 +116,10 @@ pub fn compute_stats(samples: &[BatterySample]) -> BatteryStats {
         };
     }
 
-    let min_battery = samples.iter().map(|s| s.battery).min();
-    let max_battery = samples.iter().map(|s| s.battery).max();
+    let min_battery = samples.iter().map(|s| s.battery.min(100)).min();
+    let max_battery = samples.iter().map(|s| s.battery.min(100)).max();
     let latest = samples.last().unwrap();
+    let latest_battery = latest.battery.min(100);
 
     // Estimate discharge rate from the most recent continuous non-charging window.
     let mut drain_pct_per_hour = None;
@@ -126,18 +127,22 @@ pub fn compute_stats(samples: &[BatterySample]) -> BatteryStats {
     if !latest.charging {
         let mut start = latest;
         for s in samples.iter().rev().skip(1) {
-            if s.charging || s.model != latest.model || s.battery < start.battery {
+            if s.charging
+                || s.model != latest.model
+                || s.timestamp_secs > start.timestamp_secs
+                || s.battery.min(100) < start.battery.min(100)
+            {
                 break;
             }
             start = s;
         }
         let dt_secs = latest.timestamp_secs.saturating_sub(start.timestamp_secs);
-        let d_pct = start.battery.saturating_sub(latest.battery);
+        let d_pct = start.battery.min(100).saturating_sub(latest_battery);
         if dt_secs >= 300 && d_pct > 0 {
             let rate = f32::from(d_pct) / (dt_secs as f32 / 3600.0);
             drain_pct_per_hour = Some((rate * 10.0).round() / 10.0);
             if rate > 0.1 {
-                let hrs = f32::from(latest.battery) / rate;
+                let hrs = f32::from(latest_battery) / rate;
                 estimated_hours_left = Some((hrs * 10.0).round() / 10.0);
             }
         }
@@ -145,7 +150,7 @@ pub fn compute_stats(samples: &[BatterySample]) -> BatteryStats {
 
     BatteryStats {
         sample_count: samples.len(),
-        latest_battery: Some(latest.battery),
+        latest_battery: Some(latest_battery),
         min_battery,
         max_battery,
         drain_pct_per_hour,
@@ -243,5 +248,33 @@ mod tests {
         assert_eq!(charging.latest_battery, Some(75));
         assert_eq!(charging.drain_pct_per_hour, None);
         assert_eq!(charging.estimated_hours_left, None);
+    }
+
+    #[test]
+    fn compute_stats_stops_at_non_monotonic_timestamps_and_clamps_battery() {
+        let samples = vec![
+            BatterySample {
+                timestamp_secs: 9000,
+                model: "MOMENTUM 5".into(),
+                battery: 120,
+                charging: false,
+            },
+            BatterySample {
+                timestamp_secs: 3600,
+                model: "MOMENTUM 5".into(),
+                battery: 90,
+                charging: false,
+            },
+            BatterySample {
+                timestamp_secs: 7200,
+                model: "MOMENTUM 5".into(),
+                battery: 80,
+                charging: false,
+            },
+        ];
+        let stats = compute_stats(&samples);
+        assert_eq!(stats.max_battery, Some(100));
+        assert_eq!(stats.drain_pct_per_hour, Some(10.0));
+        assert_eq!(stats.estimated_hours_left, Some(8.0));
     }
 }
