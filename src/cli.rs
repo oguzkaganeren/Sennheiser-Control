@@ -30,7 +30,7 @@ pub enum CliCommand {
     Anc { mode: NoiseMode },
     AncCycle,
     Shortcuts,
-    EqList,
+    EqList { json: bool },
     EqGet { json: bool },
     EqSet { preset: String },
     EqExport { path: Option<String> },
@@ -192,7 +192,7 @@ COMMANDS:
   status [--json|--waybar] [--watch [s]]  Show or stream headset status
   anc <adaptive|custom|transparency|off|cycle>  Switch or cycle noise control mode
   shortcuts                               Show global hotkey snippets (Hyprland/Sway/KDE)
-  eq list                                 List built-in and custom EQ presets
+  eq list [--json]                        List built-in and custom EQ presets
   eq get [--json]                         Show active EQ gains and matched preset
   eq set <preset>                         Apply an EQ preset (case-insensitive)
   eq export [file]                        Export custom EQ presets as JSON
@@ -367,7 +367,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
         "eq" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
             Some("list") => {
                 reject_extra(2)?;
-                CliCommand::EqList
+                CliCommand::EqList { json }
             }
             Some("get") => {
                 reject_extra(2)?;
@@ -634,8 +634,26 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    if matches!(opts.command, CliCommand::EqList) {
-        for preset in load_all_presets() {
+    if let CliCommand::EqList { json } = opts.command {
+        let presets = load_all_presets();
+        if json {
+            let items: Vec<_> = presets
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "name": p.name,
+                        "builtin": p.builtin,
+                        "gains": p.gains,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        for preset in presets {
             let tag = if preset.builtin { "builtin" } else { "custom" };
             let gains = preset
                 .gains
@@ -1045,7 +1063,7 @@ Shortcut: Meta+Shift+N"
         CliCommand::Help
         | CliCommand::Version
         | CliCommand::Status { .. }
-        | CliCommand::EqList
+        | CliCommand::EqList { .. }
         | CliCommand::EqExport { .. }
         | CliCommand::EqImport { .. }
         | CliCommand::EqImportAutoEq { .. }
@@ -1151,6 +1169,9 @@ mod tests {
                 preset: "Hip-Hop".into()
             }
         );
+
+        let eq_list = parse_args(&args(&["eq", "list", "--json"])).unwrap().unwrap();
+        assert_eq!(eq_list.command, CliCommand::EqList { json: true });
     }
 
     #[test]
