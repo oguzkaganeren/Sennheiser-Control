@@ -320,15 +320,23 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
     }
 
     if positional.is_empty() {
-        return Ok(None);
+        return Err("missing command (run with --help for usage)".into());
     }
+
+    let reject_extra = |expected_max: usize| -> Result<(), String> {
+        if let Some(extra) = positional.get(expected_max) {
+            return Err(format!("unexpected argument '{extra}'"));
+        }
+        Ok(())
+    };
 
     let command = match positional[0].to_ascii_lowercase().as_str() {
         "help" => CliCommand::Help,
         "version" => CliCommand::Version,
         "status" => {
-            if positional.len() > 1 {
-                return Err(format!("unexpected argument '{}'", positional[1]));
+            reject_extra(1)?;
+            if json && waybar {
+                return Err("--json and --waybar cannot be used together".into());
             }
             CliCommand::Status {
                 json,
@@ -337,6 +345,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
         }
         "anc" => {
+            reject_extra(2)?;
             let Some(mode_arg) = positional.get(1) else {
                 return Err(
                     "missing mode for 'anc' (expected: adaptive, custom, transparency, off, cycle)"
@@ -351,10 +360,19 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 }
             }
         }
-        "shortcuts" => CliCommand::Shortcuts,
+        "shortcuts" => {
+            reject_extra(1)?;
+            CliCommand::Shortcuts
+        }
         "eq" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
-            Some("list") => CliCommand::EqList,
-            Some("get") => CliCommand::EqGet { json },
+            Some("list") => {
+                reject_extra(2)?;
+                CliCommand::EqList
+            }
+            Some("get") => {
+                reject_extra(2)?;
+                CliCommand::EqGet { json }
+            }
             Some("set") => {
                 if positional.len() < 3 {
                     return Err("missing preset name for 'eq set'".into());
@@ -363,10 +381,14 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                     preset: positional[2..].join(" "),
                 }
             }
-            Some("export") => CliCommand::EqExport {
-                path: positional.get(2).map(|s| (*s).to_string()),
-            },
+            Some("export") => {
+                reject_extra(3)?;
+                CliCommand::EqExport {
+                    path: positional.get(2).map(|s| (*s).to_string()),
+                }
+            }
             Some("import") => {
+                reject_extra(3)?;
                 let Some(path) = positional.get(2) else {
                     return Err("missing file path for 'eq import'".into());
                 };
@@ -396,6 +418,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             None => return Err("missing eq subcommand (expected: list, get, set, export, import, import-autoeq)".into()),
         },
         "bass" => {
+            reject_extra(2)?;
             let Some(val) = positional.get(1) else {
                 return Err("missing value for 'bass' (expected: on, off)".into());
             };
@@ -404,6 +427,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
         }
         "spatial" => {
+            reject_extra(2)?;
             let Some(val) = positional.get(1) else {
                 return Err("missing value for 'spatial' (expected: on, off)".into());
             };
@@ -411,12 +435,22 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 enabled: parse_bool_toggle(val)?,
             }
         }
-        "battery-history" => CliCommand::BatteryHistory { json, csv },
+        "battery-history" => {
+            reject_extra(1)?;
+            if json && csv {
+                return Err("--json and --csv cannot be used together".into());
+            }
+            CliCommand::BatteryHistory { json, csv }
+        }
         "backup" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
-            Some("export") => CliCommand::BackupExport {
-                path: positional.get(2).map(|s| (*s).to_string()),
-            },
+            Some("export") => {
+                reject_extra(3)?;
+                CliCommand::BackupExport {
+                    path: positional.get(2).map(|s| (*s).to_string()),
+                }
+            }
             Some("import") => {
+                reject_extra(3)?;
                 let Some(path) = positional.get(2) else {
                     return Err("missing file path for 'backup import'".into());
                 };
@@ -431,39 +465,45 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
             None => return Err("missing backup subcommand (expected: export, import)".into()),
         },
-        "autostart" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
-            Some("on") | Some("enable") | Some("enabled") => CliCommand::Autostart {
-                action: AutostartAction::Enable,
-            },
-            Some("off") | Some("disable") | Some("disabled") => CliCommand::Autostart {
-                action: AutostartAction::Disable,
-            },
-            Some("status") | None => CliCommand::Autostart {
-                action: AutostartAction::Status,
-            },
-            Some(other) => {
-                return Err(format!(
-                    "unknown autostart action '{other}' (expected: on, off, status)"
-                ));
+        "autostart" => {
+            reject_extra(2)?;
+            match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
+                Some("on") | Some("enable") | Some("enabled") => CliCommand::Autostart {
+                    action: AutostartAction::Enable,
+                },
+                Some("off") | Some("disable") | Some("disabled") => CliCommand::Autostart {
+                    action: AutostartAction::Disable,
+                },
+                Some("status") | None => CliCommand::Autostart {
+                    action: AutostartAction::Status,
+                },
+                Some(other) => {
+                    return Err(format!(
+                        "unknown autostart action '{other}' (expected: on, off, status)"
+                    ));
+                }
             }
-        },
-        "completions" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
-            Some("bash") => CliCommand::Completions {
-                shell: ShellKind::Bash,
-            },
-            Some("zsh") => CliCommand::Completions {
-                shell: ShellKind::Zsh,
-            },
-            Some("fish") => CliCommand::Completions {
-                shell: ShellKind::Fish,
-            },
-            Some(other) => {
-                return Err(format!(
-                    "unknown shell '{other}' (expected: bash, zsh, fish)"
-                ));
+        }
+        "completions" => {
+            reject_extra(2)?;
+            match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
+                Some("bash") => CliCommand::Completions {
+                    shell: ShellKind::Bash,
+                },
+                Some("zsh") => CliCommand::Completions {
+                    shell: ShellKind::Zsh,
+                },
+                Some("fish") => CliCommand::Completions {
+                    shell: ShellKind::Fish,
+                },
+                Some(other) => {
+                    return Err(format!(
+                        "unknown shell '{other}' (expected: bash, zsh, fish)"
+                    ));
+                }
+                None => return Err("missing shell name (expected: bash, zsh, fish)".into()),
             }
-            None => return Err("missing shell name (expected: bash, zsh, fish)".into()),
-        },
+        }
         other => return Err(format!("unknown command '{other}' (try --help)")),
     };
 
@@ -506,7 +546,7 @@ _sennheiser_control() {
     local cur prev
     cur=\"${COMP_WORDS[COMP_CWORD]}\"
     prev=\"${COMP_WORDS[COMP_CWORD-1]}\"
-    local cmds=\"status anc shortcuts eq bass spatial battery-history backup autostart completions help\"
+    local cmds=\"status anc shortcuts eq bass spatial battery-history backup autostart completions version help\"
     case \"$prev\" in
         anc) COMPREPLY=( $(compgen -W \"adaptive custom transparency off cycle\" -- \"$cur\") ); return 0 ;;
         eq) COMPREPLY=( $(compgen -W \"list get set export import import-autoeq\" -- \"$cur\") ); return 0 ;;
@@ -517,7 +557,7 @@ _sennheiser_control() {
         --simulate) COMPREPLY=( $(compgen -W \"m5 mtw5 m4 accentum\" -- \"$cur\") ); return 0 ;;
     esac
     if [[ \"$cur\" == -* ]]; then
-        COMPREPLY=( $(compgen -W \"--simulate --json --waybar --watch --csv --help\" -- \"$cur\") )
+        COMPREPLY=( $(compgen -W \"--simulate --json --waybar --watch --csv --version --help\" -- \"$cur\") )
         return 0
     fi
     COMPREPLY=( $(compgen -W \"$cmds\" -- \"$cur\") )
@@ -541,9 +581,10 @@ _sennheiser_control() {
     'backup:Export or restore settings and presets'
     'autostart:Manage XDG desktop autostart entry'
     'completions:Print shell completion script'
+    'version:Print version'
     'help:Show help message'
   )
-  _arguments '1:command:->cmd' '*::args:->args' '--simulate[Run against simulated headset]:model:(m5 mtw5 m4 accentum)'
+  _arguments '1:command:->cmd' '*::args:->args' '--simulate[Run against simulated headset]:model:(m5 mtw5 m4 accentum)' '(-V --version)'{-V,--version}'[Print version]'
   case $state in
     cmd) _describe 'command' commands ;;
     args)
@@ -565,8 +606,9 @@ _sennheiser_control
             "\
 complete -c sennheiser-control -f
 complete -c sennheiser-control -l simulate -r -a 'm5 mtw5 m4 accentum' -d 'Run against simulated headset'
+complete -c sennheiser-control -s V -l version -d 'Print version'
 complete -c sennheiser-control -s h -l help -d 'Show help message'
-complete -c sennheiser-control -n '__fish_use_subcommand' -a 'status anc shortcuts eq bass spatial battery-history backup autostart completions help'
+complete -c sennheiser-control -n '__fish_use_subcommand' -a 'status anc shortcuts eq bass spatial battery-history backup autostart completions version help'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from anc' -a 'adaptive custom transparency off cycle'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from eq' -a 'list get set export import import-autoeq'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from bass spatial' -a 'on off'
@@ -1131,6 +1173,12 @@ mod tests {
     #[test]
     fn rejects_invalid_flags_and_modes() {
         assert!(parse_args(&args(&["--unknown"])).is_err());
+        assert!(parse_args(&args(&["--json"])).is_err());
+        assert!(parse_args(&args(&["--simulate", "m5"])).is_err());
+        assert!(parse_args(&args(&["status", "--json", "--waybar"])).is_err());
+        assert!(parse_args(&args(&["battery-history", "--json", "--csv"])).is_err());
+        assert!(parse_args(&args(&["anc", "off", "extra"])).is_err());
+        assert!(parse_args(&args(&["bass", "on", "extra"])).is_err());
         assert!(parse_args(&args(&["anc", "turbo"])).is_err());
         assert!(parse_args(&args(&["bass", "maybe"])).is_err());
         assert!(parse_args(&args(&["completions", "powershell"])).is_err());
@@ -1146,7 +1194,10 @@ mod tests {
             }
         );
         assert!(generate_completions(ShellKind::Bash).contains("complete -F _sennheiser_control"));
+        assert!(generate_completions(ShellKind::Bash).contains("--version"));
         assert!(generate_completions(ShellKind::Zsh).contains("#compdef sennheiser-control"));
+        assert!(generate_completions(ShellKind::Zsh).contains("--version"));
         assert!(generate_completions(ShellKind::Fish).contains("complete -c sennheiser-control"));
+        assert!(generate_completions(ShellKind::Fish).contains("-l version"));
     }
 }
