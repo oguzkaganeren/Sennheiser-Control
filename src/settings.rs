@@ -67,6 +67,39 @@ impl AppSettings {
     pub fn device_profile(&self, mac: &str) -> Option<&DeviceProfile> {
         self.device_profiles.get(&mac.trim().to_ascii_uppercase())
     }
+
+    pub fn sanitized(mut self) -> Self {
+        self.preferred_mac = self
+            .preferred_mac
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| m.to_ascii_uppercase());
+        self.device_profiles = self
+            .device_profiles
+            .into_iter()
+            .filter_map(|(mac, mut profile)| {
+                let key = mac.trim().to_ascii_uppercase();
+                if key.is_empty() {
+                    return None;
+                }
+                profile.last_noise_mode = profile
+                    .last_noise_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                profile.last_eq_preset = profile
+                    .last_eq_preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                Some((key, profile))
+            })
+            .collect();
+        self
+    }
 }
 
 impl Default for AppSettings {
@@ -120,8 +153,8 @@ pub fn load_settings() -> AppSettings {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return AppSettings::default();
     };
-    match serde_json::from_str(&text) {
-        Ok(settings) => settings,
+    match serde_json::from_str::<AppSettings>(&text) {
+        Ok(settings) => settings.sanitized(),
         Err(err) => {
             tracing::warn!("Failed to parse settings at {}: {err}", path.display());
             AppSettings::default()
@@ -328,11 +361,12 @@ pub fn export_backup_json(
 }
 
 pub fn parse_backup_json(json: &str) -> Result<ConfigBackup, String> {
-    let backup: ConfigBackup =
+    let mut backup: ConfigBackup =
         serde_json::from_str(json).map_err(|e| format!("invalid backup JSON: {e}"))?;
     if backup.version == 0 || backup.version > 1 {
         return Err(format!("unsupported backup version {}", backup.version));
     }
+    backup.settings = backup.settings.sanitized();
     Ok(backup)
 }
 
@@ -488,6 +522,38 @@ mod tests {
                 .as_deref(),
             Some("Adaptive ANC")
         );
+    }
+
+    #[test]
+    fn sanitized_normalizes_preferred_mac_and_device_profiles() {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "  aa:bb:cc:dd:ee:ff ".to_string(),
+            DeviceProfile {
+                last_noise_mode: Some(" Transparency ".into()),
+                last_eq_preset: Some("   ".into()),
+            },
+        );
+        profiles.insert("   ".to_string(), DeviceProfile::default());
+
+        let raw = AppSettings {
+            preferred_mac: Some(" 11:22:33:44:55:66 ".into()),
+            device_profiles: profiles,
+            ..Default::default()
+        };
+        let clean = raw.sanitized();
+        assert_eq!(clean.preferred_mac.as_deref(), Some("11:22:33:44:55:66"));
+        assert_eq!(clean.device_profiles.len(), 1);
+        let dev = clean.device_profile("aa:bb:cc:dd:ee:ff").unwrap();
+        assert_eq!(dev.last_noise_mode.as_deref(), Some("Transparency"));
+        assert_eq!(dev.last_eq_preset, None);
+
+        let blank_mac = AppSettings {
+            preferred_mac: Some("   ".into()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(blank_mac.preferred_mac, None);
     }
 
     #[test]
