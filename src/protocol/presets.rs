@@ -176,6 +176,30 @@ pub fn import_presets_json(existing: &mut Vec<EqPreset>, json: &str) -> Result<u
     Ok(added)
 }
 
+/// Removes a custom EQ preset matching `name` (case-insensitively).
+/// Refuses to remove built-in presets and returns the canonical deleted preset name.
+pub fn delete_custom_preset(presets: &mut Vec<EqPreset>, name: &str) -> Result<String, String> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return Err("preset name cannot be empty".into());
+    }
+    let Some(idx) = presets
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(needle))
+    else {
+        return Err(format!(
+            "preset '{needle}' not found (run 'sennheiser-control eq list')"
+        ));
+    };
+    if presets[idx].builtin {
+        return Err(format!(
+            "cannot delete built-in preset '{}'",
+            presets[idx].name
+        ));
+    }
+    Ok(presets.remove(idx).name)
+}
+
 fn target_band_centers_hz(target_bands: usize) -> Vec<f32> {
     match target_bands {
         5 => vec![63.0, 250.0, 1000.0, 4000.0, 8000.0],
@@ -319,5 +343,24 @@ mod tests {
         assert_eq!(import_presets_json(&mut target, json).unwrap(), 1);
         let imported = target.iter().find(|p| p.name == "Extreme").unwrap();
         assert_eq!(imported.gains, vec![6.0, -6.0, 0.0, 3.0, -2.0]);
+    }
+
+    #[test]
+    fn delete_custom_preset_protects_builtins_and_removes_custom() {
+        let mut presets = builtin_presets();
+        presets.push(EqPreset {
+            name: "Late Night".into(),
+            gains: vec![1.0, 0.5, 0.0, -0.5, -1.0],
+            builtin: false,
+        });
+
+        assert!(delete_custom_preset(&mut presets, "Neutral").is_err());
+        assert!(delete_custom_preset(&mut presets, "Missing").is_err());
+        assert!(delete_custom_preset(&mut presets, "   ").is_err());
+        assert_eq!(
+            delete_custom_preset(&mut presets, "late night").unwrap(),
+            "Late Night"
+        );
+        assert!(!presets.iter().any(|p| p.name == "Late Night"));
     }
 }
