@@ -507,6 +507,30 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
         other => return Err(format!("unknown command '{other}' (try --help)")),
     };
 
+    if waybar && !matches!(command, CliCommand::Status { .. }) {
+        return Err("--waybar can only be used with 'status'".into());
+    }
+    if watch_secs.is_some() && !matches!(command, CliCommand::Status { .. }) {
+        return Err("--watch can only be used with 'status'".into());
+    }
+    if csv && !matches!(command, CliCommand::BatteryHistory { .. }) {
+        return Err("--csv can only be used with 'battery-history'".into());
+    }
+    if json
+        && !matches!(
+            command,
+            CliCommand::Status { .. }
+                | CliCommand::EqList { .. }
+                | CliCommand::EqGet { .. }
+                | CliCommand::BatteryHistory { .. }
+        )
+    {
+        return Err(
+            "--json can only be used with 'status', 'eq list', 'eq get', or 'battery-history'"
+                .into(),
+        );
+    }
+
     Ok(Some(CliOptions { command, simulate }))
 }
 
@@ -672,7 +696,8 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
             let json =
                 export_presets_json(&presets, false).map_err(|e| format!("export failed: {e}"))?;
             if let Some(p) = path {
-                std::fs::write(p, json).map_err(|e| format!("could not write '{p}': {e}"))?;
+                crate::settings::write_file_atomic(std::path::Path::new(p), &json)
+                    .map_err(|e| format!("could not write '{p}': {e}"))?;
                 println!("Exported custom presets -> {p}");
             } else {
                 println!("{json}");
@@ -794,7 +819,8 @@ Shortcut: Meta+Shift+N"
             let state = connect_cli_client(opts.simulate).ok().map(|(_, s)| s);
             let json = export_backup_json(&settings, &presets, state.as_ref())?;
             if let Some(p) = path {
-                std::fs::write(p, json).map_err(|e| format!("could not write '{p}': {e}"))?;
+                crate::settings::write_file_atomic(std::path::Path::new(p), &json)
+                    .map_err(|e| format!("could not write '{p}': {e}"))?;
                 println!("Exported backup -> {p}");
             } else {
                 println!("{json}");
@@ -1203,6 +1229,10 @@ mod tests {
         assert!(parse_args(&args(&["anc", "turbo"])).is_err());
         assert!(parse_args(&args(&["bass", "maybe"])).is_err());
         assert!(parse_args(&args(&["completions", "powershell"])).is_err());
+        assert!(parse_args(&args(&["anc", "off", "--json"])).is_err());
+        assert!(parse_args(&args(&["eq", "list", "--csv"])).is_err());
+        assert!(parse_args(&args(&["eq", "get", "--waybar"])).is_err());
+        assert!(parse_args(&args(&["eq", "get", "--watch", "5"])).is_err());
     }
 
     #[test]
