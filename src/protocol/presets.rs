@@ -110,6 +110,13 @@ pub fn load_all_presets() -> Vec<EqPreset> {
         && let Ok(custom) = serde_json::from_str::<Vec<EqPreset>>(&text)
     {
         for mut p in custom {
+            p.name = p.name.trim().to_string();
+            if p.name.is_empty() || p.gains.is_empty() || !p.gains.iter().all(|g| g.is_finite()) {
+                continue;
+            }
+            for g in &mut p.gains {
+                *g = g.clamp(-6.0, 6.0);
+            }
             p.builtin = false;
             if !list.iter().any(|b| b.name.eq_ignore_ascii_case(&p.name)) {
                 list.push(p);
@@ -123,12 +130,9 @@ pub fn save_custom_presets(presets: &[EqPreset]) -> std::io::Result<()> {
     let Some(path) = custom_presets_path() else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let custom: Vec<&EqPreset> = presets.iter().filter(|p| !p.builtin).collect();
     let json = serde_json::to_string_pretty(&custom)?;
-    std::fs::write(path, json)
+    crate::settings::write_file_atomic(&path, &json)
 }
 
 /// Serializes presets to pretty JSON for sharing/backup.
@@ -151,8 +155,14 @@ pub fn import_presets_json(existing: &mut Vec<EqPreset>, json: &str) -> Result<u
     let mut added = 0usize;
     for mut preset in incoming {
         preset.name = preset.name.trim().to_string();
-        if preset.name.is_empty() || preset.gains.is_empty() {
+        if preset.name.is_empty()
+            || preset.gains.is_empty()
+            || !preset.gains.iter().all(|g| g.is_finite())
+        {
             continue;
+        }
+        for g in &mut preset.gains {
+            *g = g.clamp(-6.0, 6.0);
         }
         preset.builtin = false;
         if !existing
@@ -188,13 +198,19 @@ pub fn parse_autoeq_graphic_eq(
     content: &str,
     target_bands: usize,
 ) -> Result<EqPreset, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("preset name cannot be empty".into());
+    }
     let line = content
         .lines()
         .find_map(|l| {
             let trimmed = l.trim();
-            trimmed
-                .strip_prefix("GraphicEQ:")
-                .or_else(|| trimmed.strip_prefix("graphiceq:"))
+            if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("graphiceq:") {
+                Some(&trimmed[10..])
+            } else {
+                None
+            }
         })
         .ok_or_else(|| "no 'GraphicEQ:' line found in AutoEq file".to_string())?;
 
@@ -205,7 +221,9 @@ pub fn parse_autoeq_graphic_eq(
             continue;
         };
         if let (Ok(freq), Ok(gain)) = (f_str.parse::<f32>(), g_str.parse::<f32>())
+            && freq.is_finite()
             && freq > 0.0
+            && gain.is_finite()
         {
             points.push((freq, gain));
         }
@@ -242,7 +260,7 @@ pub fn parse_autoeq_graphic_eq(
         .collect();
 
     Ok(EqPreset {
-        name: name.trim().to_string(),
+        name: clean_name.to_string(),
         gains,
         builtin: false,
     })
@@ -285,5 +303,21 @@ mod tests {
         assert_eq!(preset.name, "Harman");
         assert!(!preset.builtin);
         assert_eq!(preset.gains, vec![2.0, 1.0, 0.0, -1.5, -2.0]);
+
+        let mixed_case = "GRAPHICEQ: inf 9.0; 63 NaN; 63 12.0; 8000 -12.0\n";
+        let clamped = parse_autoeq_graphic_eq("  Boost  ", mixed_case, 5).unwrap();
+        assert_eq!(clamped.name, "Boost");
+        assert_eq!(clamped.gains[0], 6.0);
+        assert_eq!(clamped.gains[4], -6.0);
+        assert!(parse_autoeq_graphic_eq("   ", sample, 5).is_err());
+    }
+
+    #[test]
+    fn import_presets_clamps_out_of_range_gains() {
+        let mut target = builtin_presets();
+        let json = r#"[{"name":"Extreme","gains":[15.0,-10.0,0.0,3.0,-2.0]}]"#;
+        assert_eq!(import_presets_json(&mut target, json).unwrap(), 1);
+        let imported = target.iter().find(|p| p.name == "Extreme").unwrap();
+        assert_eq!(imported.gains, vec![6.0, -6.0, 0.0, 3.0, -2.0]);
     }
 }
