@@ -124,10 +124,15 @@ pub fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join(APP_DIR).join(SETTINGS_FILE))
 }
 
-pub fn write_file_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+fn ensure_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+    Ok(())
+}
+
+pub fn write_file_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    ensure_parent_dir(path)?;
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = path
         .file_name()
@@ -565,6 +570,8 @@ mod tests {
 
     #[test]
     fn write_file_atomic_replaces_without_leaving_temp_files() {
+        assert!(ensure_parent_dir(std::path::Path::new("bare.json")).is_ok());
+
         let dir = std::env::temp_dir().join(format!(
             "sennheiser-atomic-test-{}",
             std::process::id()

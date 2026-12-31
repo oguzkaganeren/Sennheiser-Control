@@ -379,44 +379,62 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 if positional.len() < 3 {
                     return Err("missing preset name for 'eq set'".into());
                 }
-                CliCommand::EqSet {
-                    preset: positional[2..].join(" "),
+                let preset = positional[2..].join(" ").trim().to_string();
+                if preset.is_empty() {
+                    return Err("preset name for 'eq set' cannot be empty".into());
                 }
+                CliCommand::EqSet { preset }
             }
             Some("delete") => {
                 if positional.len() < 3 {
                     return Err("missing preset name for 'eq delete'".into());
                 }
-                CliCommand::EqDelete {
-                    preset: positional[2..].join(" "),
+                let preset = positional[2..].join(" ").trim().to_string();
+                if preset.is_empty() {
+                    return Err("preset name for 'eq delete' cannot be empty".into());
                 }
+                CliCommand::EqDelete { preset }
             }
             Some("export") => {
                 reject_extra(3)?;
-                CliCommand::EqExport {
-                    path: positional.get(2).map(|s| (*s).to_string()),
-                }
+                let path = match positional.get(2) {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err("file path for 'eq export' cannot be empty".into());
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    None => None,
+                };
+                CliCommand::EqExport { path }
             }
             Some("import") => {
                 reject_extra(3)?;
-                let Some(path) = positional.get(2) else {
+                let Some(path) = positional.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+                else {
                     return Err("missing file path for 'eq import'".into());
                 };
                 CliCommand::EqImport {
-                    path: (*path).to_string(),
+                    path: path.to_string(),
                 }
             }
             Some("import-autoeq") => {
-                let Some(path) = positional.get(2) else {
+                let Some(path) = positional.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+                else {
                     return Err("missing file path for 'eq import-autoeq'".into());
                 };
                 let name = if positional.len() > 3 {
-                    Some(positional[3..].join(" "))
+                    let joined = positional[3..].join(" ").trim().to_string();
+                    if joined.is_empty() {
+                        return Err("preset name for 'eq import-autoeq' cannot be empty".into());
+                    }
+                    Some(joined)
                 } else {
                     None
                 };
                 CliCommand::EqImportAutoEq {
-                    path: (*path).to_string(),
+                    path: path.to_string(),
                     name,
                 }
             }
@@ -455,17 +473,26 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
         "backup" => match positional.get(1).copied().map(str::to_ascii_lowercase).as_deref() {
             Some("export") => {
                 reject_extra(3)?;
-                CliCommand::BackupExport {
-                    path: positional.get(2).map(|s| (*s).to_string()),
-                }
+                let path = match positional.get(2) {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err("file path for 'backup export' cannot be empty".into());
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    None => None,
+                };
+                CliCommand::BackupExport { path }
             }
             Some("import") => {
                 reject_extra(3)?;
-                let Some(path) = positional.get(2) else {
+                let Some(path) = positional.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+                else {
                     return Err("missing file path for 'backup import'".into());
                 };
                 CliCommand::BackupImport {
-                    path: (*path).to_string(),
+                    path: path.to_string(),
                 }
             }
             Some(other) => {
@@ -1262,6 +1289,14 @@ mod tests {
         assert!(parse_args(&args(&["eq", "list", "--csv"])).is_err());
         assert!(parse_args(&args(&["eq", "get", "--waybar"])).is_err());
         assert!(parse_args(&args(&["eq", "get", "--watch", "5"])).is_err());
+        assert!(parse_args(&args(&["eq", "set", "   "])).is_err());
+        assert!(parse_args(&args(&["eq", "delete", "   "])).is_err());
+        assert!(parse_args(&args(&["eq", "export", "   "])).is_err());
+        assert!(parse_args(&args(&["eq", "import", "   "])).is_err());
+        assert!(parse_args(&args(&["eq", "import-autoeq", "   "])).is_err());
+        assert!(parse_args(&args(&["eq", "import-autoeq", "a.txt", "   "])).is_err());
+        assert!(parse_args(&args(&["backup", "export", "   "])).is_err());
+        assert!(parse_args(&args(&["backup", "import", "   "])).is_err());
     }
 
     #[test]
