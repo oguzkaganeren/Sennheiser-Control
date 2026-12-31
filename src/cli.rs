@@ -22,6 +22,7 @@ use crate::transport::simulator::SimulatedTransport;
 pub enum CliCommand {
     Help,
     Version,
+    Devices { json: bool },
     Status {
         json: bool,
         waybar: bool,
@@ -190,6 +191,7 @@ USAGE:
   sennheiser-control <COMMAND> [OPTIONS]  Run a headless CLI command
 
 COMMANDS:
+  devices [--json]                        List paired/connected Bluetooth devices
   status [--json|--waybar] [--watch [s]]  Show or stream headset status
   anc <adaptive|custom|transparency|off|cycle>  Switch or cycle noise control mode
   shortcuts                               Show global hotkey snippets (Hyprland/Sway/KDE)
@@ -335,6 +337,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
     let command = match positional[0].to_ascii_lowercase().as_str() {
         "help" => CliCommand::Help,
         "version" => CliCommand::Version,
+        "devices" => {
+            reject_extra(1)?;
+            CliCommand::Devices { json }
+        }
         "status" => {
             reject_extra(1)?;
             if json && waybar {
@@ -556,14 +562,15 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
     if json
         && !matches!(
             command,
-            CliCommand::Status { .. }
+            CliCommand::Devices { .. }
+                | CliCommand::Status { .. }
                 | CliCommand::EqList { .. }
                 | CliCommand::EqGet { .. }
                 | CliCommand::BatteryHistory { .. }
         )
     {
         return Err(
-            "--json can only be used with 'status', 'eq list', 'eq get', or 'battery-history'"
+            "--json can only be used with 'devices', 'status', 'eq list', 'eq get', or 'battery-history'"
                 .into(),
         );
     }
@@ -607,7 +614,7 @@ _sennheiser_control() {
     local cur prev
     cur=\"${COMP_WORDS[COMP_CWORD]}\"
     prev=\"${COMP_WORDS[COMP_CWORD-1]}\"
-    local cmds=\"status anc shortcuts eq bass spatial battery-history backup autostart completions version help\"
+    local cmds=\"devices status anc shortcuts eq bass spatial battery-history backup autostart completions version help\"
     case \"$prev\" in
         anc) COMPREPLY=( $(compgen -W \"adaptive custom transparency off cycle\" -- \"$cur\") ); return 0 ;;
         eq) COMPREPLY=( $(compgen -W \"list get set delete export import import-autoeq\" -- \"$cur\") ); return 0 ;;
@@ -632,6 +639,7 @@ complete -F _sennheiser_control sennheiser-control
 _sennheiser_control() {
   local -a commands
   commands=(
+    'devices:List paired/connected Bluetooth devices'
     'status:Show or stream headset status'
     'anc:Switch or cycle noise control mode'
     'shortcuts:Show global hotkey snippets'
@@ -669,7 +677,7 @@ complete -c sennheiser-control -f
 complete -c sennheiser-control -l simulate -r -a 'm5 mtw5 m4 accentum' -d 'Run against simulated headset'
 complete -c sennheiser-control -s V -l version -d 'Print version'
 complete -c sennheiser-control -s h -l help -d 'Show help message'
-complete -c sennheiser-control -n '__fish_use_subcommand' -a 'status anc shortcuts eq bass spatial battery-history backup autostart completions version help'
+complete -c sennheiser-control -n '__fish_use_subcommand' -a 'devices status anc shortcuts eq bass spatial battery-history backup autostart completions version help'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from anc' -a 'adaptive custom transparency off cycle'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from eq' -a 'list get set delete export import import-autoeq'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from bass spatial' -a 'on off'
@@ -692,6 +700,42 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
     }
     if let CliCommand::Completions { shell } = opts.command {
         print!("{}", generate_completions(shell));
+        return Ok(());
+    }
+
+    if let CliCommand::Devices { json } = opts.command {
+        let devices = discover_bluetooth_devices();
+        if json {
+            let items: Vec<_> = devices
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "mac": d.mac,
+                        "name": d.name,
+                        "connected": d.connected,
+                        "is_likely_sennheiser": d.is_likely_sennheiser,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        if devices.is_empty() {
+            println!("No paired or connected Bluetooth devices found.");
+            return Ok(());
+        }
+        for dev in devices {
+            let status = if dev.connected { "connected" } else { "paired   " };
+            let tag = if dev.is_likely_sennheiser {
+                " [Sennheiser]"
+            } else {
+                ""
+            };
+            println!("{}  [{}]  {}{}", dev.mac, status, dev.name, tag);
+        }
         return Ok(());
     }
 
@@ -1132,6 +1176,7 @@ Shortcut: Meta+Shift+N"
         }
         CliCommand::Help
         | CliCommand::Version
+        | CliCommand::Devices { .. }
         | CliCommand::Status { .. }
         | CliCommand::EqList { .. }
         | CliCommand::EqDelete { .. }
@@ -1164,6 +1209,14 @@ mod tests {
 
     #[test]
     fn parses_status_json_with_simulator() {
+        let devs = parse_args(&args(&["devices"])).unwrap().unwrap();
+        assert_eq!(devs.command, CliCommand::Devices { json: false });
+
+        let devs_json = parse_args(&args(&["devices", "--json"])).unwrap().unwrap();
+        assert_eq!(devs_json.command, CliCommand::Devices { json: true });
+        assert!(parse_args(&args(&["devices", "extra"])).is_err());
+        assert!(parse_args(&args(&["devices", "--csv"])).is_err());
+
         let opts = parse_args(&args(&["status", "--json", "--simulate", "m5"]))
             .unwrap()
             .unwrap();

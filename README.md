@@ -50,6 +50,7 @@ The app detects the connected headset via GAIA `0x1206` (Model ID) and `0x1201` 
 ### CLI Quick Examples
 
 ```bash
+sennheiser-control devices --json
 sennheiser-control status --json
 sennheiser-control status --waybar --watch 5
 sennheiser-control anc cycle
