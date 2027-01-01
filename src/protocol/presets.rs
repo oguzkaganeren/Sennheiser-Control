@@ -85,7 +85,13 @@ pub fn resample_gains(gains: &[f32], target_bands: usize) -> Vec<f32> {
 
 /// Finds the preset whose gain curve matches `gains` within 0.06 dB per band.
 pub fn match_preset<'a>(presets: &'a [EqPreset], gains: &[f32]) -> Option<&'a str> {
+    if gains.is_empty() {
+        return None;
+    }
     presets.iter().find_map(|preset| {
+        if preset.gains.is_empty() {
+            return None;
+        }
         let resampled = resample_gains(&preset.gains, gains.len());
         if resampled
             .iter()
@@ -362,5 +368,21 @@ mod tests {
             "Late Night"
         );
         assert!(!presets.iter().any(|p| p.name == "Late Night"));
+    }
+
+    #[test]
+    fn match_preset_ignores_empty_gains_and_empty_presets() {
+        let mut presets = vec![EqPreset {
+            name: "Broken".into(),
+            gains: vec![],
+            builtin: false,
+        }];
+        presets.extend(builtin_presets());
+
+        assert_eq!(match_preset(&presets, &[]), None);
+        assert_eq!(
+            match_preset(&presets, &[0.0, 0.0, 0.0, 0.0, 0.0]),
+            Some("Neutral")
+        );
     }
 }

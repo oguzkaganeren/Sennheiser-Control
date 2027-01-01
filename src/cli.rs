@@ -819,12 +819,14 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
             {
                 return Err(format!("preset '{}' already exists", preset.name));
             }
-            println!(
-                "Imported AutoEq preset '{}' -> {:?}",
-                preset.name, preset.gains
-            );
+            let name_saved = preset.name.clone();
+            let gains_saved = preset.gains.clone();
             presets.push(preset);
             save_custom_presets(&presets).map_err(|e| format!("could not save presets: {e}"))?;
+            println!(
+                "Imported AutoEq preset '{}' -> {:?}",
+                name_saved, gains_saved
+            );
             return Ok(());
         }
         CliCommand::BatteryHistory { json, csv } => {
