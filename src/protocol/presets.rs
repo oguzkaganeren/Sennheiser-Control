@@ -206,6 +206,55 @@ pub fn delete_custom_preset(presets: &mut Vec<EqPreset>, name: &str) -> Result<S
     Ok(presets.remove(idx).name)
 }
 
+/// Inserts or (when `overwrite` is true) updates a custom EQ preset using `gains`.
+/// Refuses to overwrite built-in presets or accept empty/non-finite gain curves.
+pub fn upsert_custom_preset(
+    presets: &mut Vec<EqPreset>,
+    name: &str,
+    gains: &[f32],
+    overwrite: bool,
+) -> Result<EqPreset, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("preset name cannot be empty".into());
+    }
+    if gains.is_empty() || !gains.iter().all(|g| g.is_finite()) {
+        return Err("active EQ curve is empty or invalid".into());
+    }
+    let normalized_gains: Vec<f32> = gains
+        .iter()
+        .map(|g| ((g * 2.0).round() / 2.0).clamp(-6.0, 6.0))
+        .collect();
+
+    if let Some(existing) = presets
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(clean_name))
+    {
+        if existing.builtin {
+            return Err(format!(
+                "cannot overwrite built-in preset '{}'",
+                existing.name
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "preset '{}' already exists (pass --force to overwrite)",
+                existing.name
+            ));
+        }
+        existing.gains = normalized_gains;
+        return Ok(existing.clone());
+    }
+
+    let created = EqPreset {
+        name: clean_name.to_string(),
+        gains: normalized_gains,
+        builtin: false,
+    };
+    presets.push(created.clone());
+    Ok(created)
+}
+
 fn target_band_centers_hz(target_bands: usize) -> Vec<f32> {
     match target_bands {
         5 => vec![63.0, 250.0, 1000.0, 4000.0, 8000.0],
@@ -384,5 +433,33 @@ mod tests {
             match_preset(&presets, &[0.0, 0.0, 0.0, 0.0, 0.0]),
             Some("Neutral")
         );
+    }
+
+    #[test]
+    fn upsert_custom_preset_saves_overwrites_and_protects_builtins() {
+        let mut presets = builtin_presets();
+
+        assert!(upsert_custom_preset(&mut presets, "   ", &[0.0; 5], false).is_err());
+        assert!(upsert_custom_preset(&mut presets, "Empty", &[], false).is_err());
+        assert!(upsert_custom_preset(&mut presets, "Bad", &[f32::NAN; 5], false).is_err());
+        assert!(upsert_custom_preset(&mut presets, "Neutral", &[1.0; 5], true).is_err());
+
+        let created = upsert_custom_preset(
+            &mut presets,
+            "  Late Night  ",
+            &[8.0, 1.2, 0.0, -0.8, -9.0],
+            false,
+        )
+        .unwrap();
+        assert_eq!(created.name, "Late Night");
+        assert!(!created.builtin);
+        assert_eq!(created.gains, vec![6.0, 1.0, 0.0, -1.0, -6.0]);
+
+        assert!(upsert_custom_preset(&mut presets, "late night", &[0.0; 5], false).is_err());
+        let updated =
+            upsert_custom_preset(&mut presets, "late night", &[0.5, 0.5, 0.0, -0.5, -1.0], true)
+                .unwrap();
+        assert_eq!(updated.name, "Late Night");
+        assert_eq!(updated.gains, vec![0.5, 0.5, 0.0, -0.5, -1.0]);
     }
 }

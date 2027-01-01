@@ -9,7 +9,7 @@ use crate::history::{compute_stats, export_csv, load_history};
 use crate::protocol::models::DeviceModel;
 use crate::protocol::presets::{
     delete_custom_preset, export_presets_json, import_presets_json, load_all_presets, match_preset,
-    parse_autoeq_graphic_eq, resample_gains, save_custom_presets,
+    parse_autoeq_graphic_eq, resample_gains, save_custom_presets, upsert_custom_preset,
 };
 use crate::settings::{
     apply_headset_backup, export_backup_json, is_autostart_enabled, load_settings,
@@ -34,6 +34,7 @@ pub enum CliCommand {
     EqList { json: bool },
     EqGet { json: bool },
     EqSet { preset: String },
+    EqSave { preset: String, force: bool },
     EqDelete { preset: String },
     EqExport { path: Option<String> },
     EqImport { path: String },
@@ -198,6 +199,7 @@ COMMANDS:
   eq list [--json]                        List built-in and custom EQ presets
   eq get [--json]                         Show active EQ gains and matched preset
   eq set <preset>                         Apply an EQ preset (case-insensitive)
+  eq save <preset> [--force]              Save active headset EQ curve as a custom preset
   eq delete <preset>                      Delete a custom EQ preset
   eq export [file]                        Export custom EQ presets as JSON
   eq import <file>                        Import EQ presets from a JSON file
@@ -262,6 +264,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
     let mut json = false;
     let mut csv = false;
     let mut waybar = false;
+    let mut force = false;
     let mut watch_secs: Option<u64> = None;
 
     let mut i = 0;
@@ -282,6 +285,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             "--json" => json = true,
             "--csv" => csv = true,
             "--waybar" => waybar = true,
+            "-f" | "--force" => force = true,
             "--watch" => {
                 if let Some(next) = args.get(i + 1)
                     && let Ok(secs) = next.parse::<u64>()
@@ -391,6 +395,16 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 }
                 CliCommand::EqSet { preset }
             }
+            Some("save") => {
+                if positional.len() < 3 {
+                    return Err("missing preset name for 'eq save'".into());
+                }
+                let preset = positional[2..].join(" ").trim().to_string();
+                if preset.is_empty() {
+                    return Err("preset name for 'eq save' cannot be empty".into());
+                }
+                CliCommand::EqSave { preset, force }
+            }
             Some("delete") => {
                 if positional.len() < 3 {
                     return Err("missing preset name for 'eq delete'".into());
@@ -446,10 +460,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
             Some(other) => {
                 return Err(format!(
-                    "unknown eq subcommand '{other}' (expected: list, get, set, delete, export, import, import-autoeq)"
+                    "unknown eq subcommand '{other}' (expected: list, get, set, save, delete, export, import, import-autoeq)"
                 ));
             }
-            None => return Err("missing eq subcommand (expected: list, get, set, delete, export, import, import-autoeq)".into()),
+            None => return Err("missing eq subcommand (expected: list, get, set, save, delete, export, import, import-autoeq)".into()),
         },
         "bass" => {
             reject_extra(2)?;
@@ -559,6 +573,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
     if csv && !matches!(command, CliCommand::BatteryHistory { .. }) {
         return Err("--csv can only be used with 'battery-history'".into());
     }
+    if force && !matches!(command, CliCommand::EqSave { .. }) {
+        return Err("--force can only be used with 'eq save'".into());
+    }
     if json
         && !matches!(
             command,
@@ -617,7 +634,7 @@ _sennheiser_control() {
     local cmds=\"devices status anc shortcuts eq bass spatial battery-history backup autostart completions version help\"
     case \"$prev\" in
         anc) COMPREPLY=( $(compgen -W \"adaptive custom transparency off cycle\" -- \"$cur\") ); return 0 ;;
-        eq) COMPREPLY=( $(compgen -W \"list get set delete export import import-autoeq\" -- \"$cur\") ); return 0 ;;
+        eq) COMPREPLY=( $(compgen -W \"list get set save delete export import import-autoeq\" -- \"$cur\") ); return 0 ;;
         bass|spatial) COMPREPLY=( $(compgen -W \"on off\" -- \"$cur\") ); return 0 ;;
         backup) COMPREPLY=( $(compgen -W \"export import\" -- \"$cur\") ); return 0 ;;
         autostart) COMPREPLY=( $(compgen -W \"on off status\" -- \"$cur\") ); return 0 ;;
@@ -625,7 +642,7 @@ _sennheiser_control() {
         --simulate) COMPREPLY=( $(compgen -W \"m5 mtw5 m4 accentum\" -- \"$cur\") ); return 0 ;;
     esac
     if [[ \"$cur\" == -* ]]; then
-        COMPREPLY=( $(compgen -W \"--simulate --json --waybar --watch --csv --version --help\" -- \"$cur\") )
+        COMPREPLY=( $(compgen -W \"--simulate --json --waybar --watch --csv --force --version --help\" -- \"$cur\") )
         return 0
     fi
     COMPREPLY=( $(compgen -W \"$cmds\" -- \"$cur\") )
@@ -659,7 +676,7 @@ _sennheiser_control() {
     args)
       case $words[1] in
         anc) _values 'mode' adaptive custom transparency off cycle ;;
-        eq) _values 'subcommand' list get set delete export import import-autoeq ;;
+        eq) _values 'subcommand' list get set save delete export import import-autoeq ;;
         bass|spatial) _values 'state' on off ;;
         backup) _values 'action' export import ;;
         autostart) _values 'action' on off status ;;
@@ -679,7 +696,7 @@ complete -c sennheiser-control -s V -l version -d 'Print version'
 complete -c sennheiser-control -s h -l help -d 'Show help message'
 complete -c sennheiser-control -n '__fish_use_subcommand' -a 'devices status anc shortcuts eq bass spatial battery-history backup autostart completions version help'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from anc' -a 'adaptive custom transparency off cycle'
-complete -c sennheiser-control -n '__fish_seen_subcommand_from eq' -a 'list get set delete export import import-autoeq'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from eq' -a 'list get set save delete export import import-autoeq'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from bass spatial' -a 'on off'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from backup' -a 'export import'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from autostart' -a 'on off status'
@@ -1158,6 +1175,18 @@ Shortcut: Meta+Shift+N"
                 .map_err(|e| format!("failed to apply EQ preset: {e}"))?;
             println!("EQ preset -> {}", found.name);
         }
+        CliCommand::EqSave { preset: name, force } => {
+            let mut updated = presets;
+            let saved = upsert_custom_preset(&mut updated, &name, &state.eq_gains, force)?;
+            save_custom_presets(&updated).map_err(|e| format!("could not save presets: {e}"))?;
+            let gains = saved
+                .gains
+                .iter()
+                .map(|g| format!("{g:+.1}"))
+                .collect::<Vec<_>>()
+                .join("  ");
+            println!("Saved custom EQ preset '{}' ({gains})", saved.name);
+        }
         CliCommand::Bass { enabled } => {
             client
                 .set_bass_boost(enabled)
@@ -1309,6 +1338,30 @@ mod tests {
             }
         );
         assert!(parse_args(&args(&["eq", "delete"])).is_err());
+
+        let eq_save = parse_args(&args(&["eq", "save", "Late", "Night"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eq_save.command,
+            CliCommand::EqSave {
+                preset: "Late Night".into(),
+                force: false,
+            }
+        );
+        let eq_save_force = parse_args(&args(&["eq", "save", "Late Night", "--force"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eq_save_force.command,
+            CliCommand::EqSave {
+                preset: "Late Night".into(),
+                force: true,
+            }
+        );
+        assert!(parse_args(&args(&["eq", "save"])).is_err());
+        assert!(parse_args(&args(&["eq", "save", "   "])).is_err());
+        assert!(parse_args(&args(&["eq", "list", "--force"])).is_err());
     }
 
     #[test]
