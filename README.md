@@ -54,6 +54,8 @@ sennheiser-control devices --json
 sennheiser-control status --json
 sennheiser-control status --waybar --watch 5
 sennheiser-control anc cycle
+sennheiser-control anc level 80
+sennheiser-control transparency level 60
 sennheiser-control eq save "Late Night"
 sennheiser-control eq import-autoeq harman.txt "Harman"
 sennheiser-control battery-history --csv

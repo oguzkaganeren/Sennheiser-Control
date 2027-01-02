@@ -30,6 +30,8 @@ pub enum CliCommand {
     },
     Anc { mode: NoiseMode },
     AncCycle,
+    AncLevel { level: u8 },
+    TransparencyLevel { level: u8 },
     Shortcuts,
     EqList { json: bool },
     EqGet { json: bool },
@@ -195,6 +197,8 @@ COMMANDS:
   devices [--json]                        List paired/connected Bluetooth devices
   status [--json|--waybar] [--watch [s]]  Show or stream headset status
   anc <adaptive|custom|transparency|off|cycle>  Switch or cycle noise control mode
+  anc level <0-100>                       Set ANC / blend intensity level (0-100%)
+  transparency level <0-100>              Set dedicated Transparency level (0-100%, M5/MTW)
   shortcuts                               Show global hotkey snippets (Hyprland/Sway/KDE)
   eq list [--json]                        List built-in and custom EQ presets
   eq get [--json]                         Show active EQ gains and matched preset
@@ -250,6 +254,14 @@ fn parse_noise_mode(raw: &str) -> Result<NoiseMode, String> {
         _ => Err(format!(
             "unknown ANC mode '{raw}' (expected: adaptive, custom, transparency, off)"
         )),
+    }
+}
+
+fn parse_percent(raw: &str, label: &str) -> Result<u8, String> {
+    let trimmed = raw.trim().trim_end_matches('%');
+    match trimmed.parse::<u8>() {
+        Ok(v) if v <= 100 => Ok(v),
+        _ => Err(format!("invalid {label} '{raw}' (expected 0-100)")),
     }
 }
 
@@ -369,19 +381,49 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
         }
         "anc" => {
-            reject_extra(2)?;
             let Some(mode_arg) = positional.get(1) else {
                 return Err(
-                    "missing mode for 'anc' (expected: adaptive, custom, transparency, off, cycle)"
+                    "missing mode for 'anc' (expected: adaptive, custom, transparency, off, cycle, level <0-100>)"
                         .into(),
                 );
             };
-            if mode_arg.eq_ignore_ascii_case("cycle") {
-                CliCommand::AncCycle
-            } else {
-                CliCommand::Anc {
-                    mode: parse_noise_mode(mode_arg)?,
+            if mode_arg.eq_ignore_ascii_case("level") {
+                reject_extra(3)?;
+                let Some(val) = positional.get(2) else {
+                    return Err("missing percentage for 'anc level' (expected 0-100)".into());
+                };
+                CliCommand::AncLevel {
+                    level: parse_percent(val, "ANC level")?,
                 }
+            } else {
+                reject_extra(2)?;
+                if mode_arg.eq_ignore_ascii_case("cycle") {
+                    CliCommand::AncCycle
+                } else {
+                    CliCommand::Anc {
+                        mode: parse_noise_mode(mode_arg)?,
+                    }
+                }
+            }
+        }
+        "transparency" => {
+            let Some(sub) = positional.get(1) else {
+                return Err("missing subcommand for 'transparency' (expected: level <0-100>)".into());
+            };
+            if sub.eq_ignore_ascii_case("level") {
+                reject_extra(3)?;
+                let Some(val) = positional.get(2) else {
+                    return Err(
+                        "missing percentage for 'transparency level' (expected 0-100)".into(),
+                    );
+                };
+                CliCommand::TransparencyLevel {
+                    level: parse_percent(val, "transparency level")?,
+                }
+            } else {
+                return Err(format!(
+                    "unknown transparency subcommand '{sub}' (expected: level <0-100>)"
+                ));
             }
         }
         "shortcuts" => {
@@ -643,9 +685,10 @@ _sennheiser_control() {
     local cur prev
     cur=\"${COMP_WORDS[COMP_CWORD]}\"
     prev=\"${COMP_WORDS[COMP_CWORD-1]}\"
-    local cmds=\"devices status anc shortcuts eq bass spatial battery-history backup autostart completions version help\"
+    local cmds=\"devices status anc transparency shortcuts eq bass spatial battery-history backup autostart completions version help\"
     case \"$prev\" in
-        anc) COMPREPLY=( $(compgen -W \"adaptive custom transparency off cycle\" -- \"$cur\") ); return 0 ;;
+        anc) COMPREPLY=( $(compgen -W \"adaptive custom transparency off cycle level\" -- \"$cur\") ); return 0 ;;
+        transparency) COMPREPLY=( $(compgen -W \"level\" -- \"$cur\") ); return 0 ;;
         eq) COMPREPLY=( $(compgen -W \"list get set save delete export import import-autoeq\" -- \"$cur\") ); return 0 ;;
         bass|spatial) COMPREPLY=( $(compgen -W \"on off\" -- \"$cur\") ); return 0 ;;
         backup) COMPREPLY=( $(compgen -W \"export import\" -- \"$cur\") ); return 0 ;;
@@ -671,6 +714,7 @@ _sennheiser_control() {
     'devices:List paired/connected Bluetooth devices'
     'status:Show or stream headset status'
     'anc:Switch or cycle noise control mode'
+    'transparency:Adjust dedicated Transparency level'
     'shortcuts:Show global hotkey snippets'
     'eq:Manage equalizer presets'
     'bass:Toggle Bass Boost'
@@ -687,7 +731,8 @@ _sennheiser_control() {
     cmd) _describe 'command' commands ;;
     args)
       case $words[1] in
-        anc) _values 'mode' adaptive custom transparency off cycle ;;
+        anc) _values 'mode' adaptive custom transparency off cycle level ;;
+        transparency) _values 'subcommand' level ;;
         eq) _values 'subcommand' list get set save delete export import import-autoeq ;;
         bass|spatial) _values 'state' on off ;;
         backup) _values 'action' export import ;;
@@ -706,8 +751,9 @@ complete -c sennheiser-control -f
 complete -c sennheiser-control -l simulate -r -a 'm5 mtw5 m4 accentum' -d 'Run against simulated headset'
 complete -c sennheiser-control -s V -l version -d 'Print version'
 complete -c sennheiser-control -s h -l help -d 'Show help message'
-complete -c sennheiser-control -n '__fish_use_subcommand' -a 'devices status anc shortcuts eq bass spatial battery-history backup autostart completions version help'
-complete -c sennheiser-control -n '__fish_seen_subcommand_from anc' -a 'adaptive custom transparency off cycle'
+complete -c sennheiser-control -n '__fish_use_subcommand' -a 'devices status anc transparency shortcuts eq bass spatial battery-history backup autostart completions version help'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from anc' -a 'adaptive custom transparency off cycle level'
+complete -c sennheiser-control -n '__fish_seen_subcommand_from transparency' -a 'level'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from eq' -a 'list get set save delete export import import-autoeq'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from bass spatial' -a 'on off'
 complete -c sennheiser-control -n '__fish_seen_subcommand_from backup' -a 'export import'
@@ -1165,6 +1211,24 @@ Shortcut: Meta+Shift+N"
                 .map_err(|e| format!("failed to cycle ANC mode: {e}"))?;
             println!("Noise Control -> {}", next.label());
         }
+        CliCommand::AncLevel { level } => {
+            client
+                .set_anc_level(level)
+                .map_err(|e| format!("failed to set ANC level: {e}"))?;
+            println!("ANC level -> {level}%");
+        }
+        CliCommand::TransparencyLevel { level } => {
+            if !state.capabilities.separate_transparency_level {
+                return Err(format!(
+                    "Dedicated transparency level is not supported on {} (use 'anc level <0-100>' for the unified blend slider)",
+                    state.model.display_name()
+                ));
+            }
+            client
+                .set_transparency_level(level)
+                .map_err(|e| format!("failed to set transparency level: {e}"))?;
+            println!("Transparency level -> {level}%");
+        }
         CliCommand::EqGet { json } => {
             let matched = match_preset(&presets, &state.eq_gains);
             if json {
@@ -1340,6 +1404,41 @@ mod tests {
             CliCommand::Anc {
                 mode: NoiseMode::Transparency
             }
+        );
+
+        let anc_lvl = parse_args(&args(&["anc", "level", "75%"])).unwrap().unwrap();
+        assert_eq!(anc_lvl.command, CliCommand::AncLevel { level: 75 });
+
+        let tr_lvl = parse_args(&args(&["transparency", "level", "60"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tr_lvl.command, CliCommand::TransparencyLevel { level: 60 });
+
+        assert!(parse_args(&args(&["anc", "level"])).is_err());
+        assert!(parse_args(&args(&["anc", "level", "101"])).is_err());
+        assert!(parse_args(&args(&["anc", "level", "50", "extra"])).is_err());
+        assert!(parse_args(&args(&["anc", "level", "50", "--json"])).is_err());
+        assert!(parse_args(&args(&["transparency"])).is_err());
+        assert!(parse_args(&args(&["transparency", "bad"])).is_err());
+        assert!(parse_args(&args(&["transparency", "level", "150"])).is_err());
+
+        // Simulator roundtrip for ANC and dedicated Transparency level commands.
+        run(CliOptions {
+            command: CliCommand::AncLevel { level: 40 },
+            simulate: Some(DeviceModel::Momentum5),
+        })
+        .unwrap();
+        run(CliOptions {
+            command: CliCommand::TransparencyLevel { level: 80 },
+            simulate: Some(DeviceModel::Momentum5),
+        })
+        .unwrap();
+        assert!(
+            run(CliOptions {
+                command: CliCommand::TransparencyLevel { level: 80 },
+                simulate: Some(DeviceModel::Momentum4),
+            })
+            .is_err()
         );
 
         let eq = parse_args(&args(&["eq", "set", "Hip-Hop"])).unwrap().unwrap();
