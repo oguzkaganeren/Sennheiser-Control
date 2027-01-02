@@ -54,6 +54,17 @@ pub fn parse_noise_mode_str(raw: &str) -> Option<NoiseMode> {
     }
 }
 
+fn resolve_preset_name<'a>(known: &'a [String], query: &str) -> Option<&'a str> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    known
+        .iter()
+        .find(|p| p.eq_ignore_ascii_case(needle))
+        .map(String::as_str)
+}
+
 struct ControlService {
     snapshot: Arc<Mutex<SharedSnapshot>>,
     tx: mpsc::Sender<ExternalCommand>,
@@ -101,11 +112,12 @@ impl ControlService {
     }
 
     fn set_eq_preset(&self, name: &str) -> bool {
-        if name.trim().is_empty() {
+        let known = self.list_presets();
+        let Some(canonical) = resolve_preset_name(&known, name) else {
             return false;
-        }
+        };
         self.tx
-            .send(ExternalCommand::SetEqPreset(name.trim().to_string()))
+            .send(ExternalCommand::SetEqPreset(canonical.to_string()))
             .is_ok()
     }
 
@@ -265,5 +277,17 @@ mod tests {
         );
         assert_eq!(parse_noise_mode_str("off"), Some(NoiseMode::Off));
         assert_eq!(parse_noise_mode_str("invalid"), None);
+    }
+
+    #[test]
+    fn resolves_known_preset_names_case_insensitively() {
+        let known = vec!["Neutral".to_string(), "Late Night".to_string()];
+        assert_eq!(resolve_preset_name(&known, "neutral"), Some("Neutral"));
+        assert_eq!(
+            resolve_preset_name(&known, "  late night "),
+            Some("Late Night")
+        );
+        assert_eq!(resolve_preset_name(&known, ""), None);
+        assert_eq!(resolve_preset_name(&known, "Unknown"), None);
     }
 }

@@ -287,6 +287,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             "--waybar" => waybar = true,
             "-f" | "--force" => force = true,
             "--watch" => {
+                if watch_secs.is_some() {
+                    return Err("duplicate --watch flag specified".into());
+                }
                 if let Some(next) = args.get(i + 1)
                     && let Ok(secs) = next.parse::<u64>()
                 {
@@ -300,6 +303,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 }
             }
             "--simulate" => {
+                if simulate.is_some() {
+                    return Err("duplicate --simulate flag specified".into());
+                }
                 let Some(val) = args.get(i + 1) else {
                     return Err("missing value for --simulate".into());
                 };
@@ -308,8 +314,14 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
             other => {
                 if let Some(val) = other.strip_prefix("--simulate=") {
+                    if simulate.is_some() {
+                        return Err("duplicate --simulate flag specified".into());
+                    }
                     simulate = Some(parse_model(val)?);
                 } else if let Some(val) = other.strip_prefix("--watch=") {
+                    if watch_secs.is_some() {
+                        return Err("duplicate --watch flag specified".into());
+                    }
                     let secs = val
                         .parse::<u64>()
                         .map_err(|_| format!("invalid --watch interval '{val}'"))?;
@@ -1075,6 +1087,26 @@ Shortcut: Meta+Shift+N"
         _ => {}
     }
 
+    // Validate EQ preset names up front so unknown presets fail immediately before
+    // attempting D-Bus forwarding or opening a Bluetooth RFCOMM connection.
+    let presets = load_all_presets();
+    if let CliCommand::EqSet { ref preset } = opts.command {
+        let Some(found) = presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(preset))
+        else {
+            return Err(format!(
+                "preset '{preset}' not found (run 'sennheiser-control eq list')"
+            ));
+        };
+        if opts.simulate.is_none()
+            && crate::dbus::client_set_eq_preset(&found.name) == Some(true)
+        {
+            println!("EQ preset -> {} (via D-Bus)", found.name);
+            return Ok(());
+        }
+    }
+
     // For single-shot mutation commands without --simulate, forward to the running GUI over D-Bus if available.
     if opts.simulate.is_none() {
         match &opts.command {
@@ -1087,12 +1119,6 @@ Shortcut: Meta+Shift+N"
             CliCommand::AncCycle => {
                 if crate::dbus::client_cycle_noise_mode() == Some(true) {
                     println!("Noise Control cycled (via D-Bus)");
-                    return Ok(());
-                }
-            }
-            CliCommand::EqSet { preset } => {
-                if crate::dbus::client_set_eq_preset(preset) == Some(true) {
-                    println!("EQ preset -> {} (via D-Bus)", preset);
                     return Ok(());
                 }
             }
@@ -1119,7 +1145,6 @@ Shortcut: Meta+Shift+N"
     }
 
     let (mut client, state) = connect_cli_client(opts.simulate)?;
-    let presets = load_all_presets();
 
     match opts.command {
         CliCommand::Anc { mode } => {
@@ -1405,6 +1430,8 @@ mod tests {
         assert!(parse_args(&args(&["eq", "import-autoeq", "a.txt", "   "])).is_err());
         assert!(parse_args(&args(&["backup", "export", "   "])).is_err());
         assert!(parse_args(&args(&["backup", "import", "   "])).is_err());
+        assert!(parse_args(&args(&["status", "--simulate", "m5", "--simulate=m4"])).is_err());
+        assert!(parse_args(&args(&["status", "--watch", "3", "--watch=5"])).is_err());
     }
 
     #[test]
